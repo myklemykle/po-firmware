@@ -1,4 +1,4 @@
-# Firmware for Pocket Operators. APP picks the program in src/: potest or dtmf.
+# Firmware for Pocket Operators. APP picks the program in src/: potest, dtmf or groove.
 # MODEL picks a digit map: PO24, PO16, PO14 or PO12.
 APP ?= potest
 MODEL ?= PO24
@@ -17,8 +17,11 @@ LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -T efm32lg89
 all: $(BUILD)/$(APP).bin
 
 SOURCES := src/$(APP).c src/board.c src/startup.c
+ifneq ($(APP),potest)
+SOURCES += src/audio.c
+endif
 
-$(BUILD)/$(APP).elf: $(SOURCES) src/board.h src/lcdmap.h src/sine_table.h efm32lg890f128.ld Makefile
+$(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld Makefile
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SOURCES) -lgcc -o $@
 	$(SIZE) $@

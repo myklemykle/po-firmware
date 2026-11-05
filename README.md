@@ -4,6 +4,7 @@ Firmware for Pocket Operators (EFM32LG), flashed over SWD by a Pocket Integrator
 
 - `potest`: chases the 16 sequencer LEDs and counts 000-999 on the LCD.
 - `dtmf`: the 16 numbered keys play DTMF tones through the codec.
+- `groove`: a simple 16-step sequencer with DTMF tones as its sounds. PO-24 only for now.
 
 Pin maps are from https://hackingthepo.weebly.com/,
 which covers the PO-12/14/16. The PO-24 map was traced from photos (lcd_map_photos.md).

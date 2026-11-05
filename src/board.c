@@ -1,15 +1,39 @@
 #include "board.h"
 #include "lcdmap.h"
 
+#define LF_CRYSTAL_TIMEOUT_MS 3000
+#define KEY_DEBOUNCE_MS 3
+
+/* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs. */
+#define LED_ON_US 40
+#define LED_OFF_US 210
+
 uint32_t cpu_mhz = 14;
+int lf_crystal_ok;
+volatile uint16_t led_mask;
 
 /* row high + column low lights an LED; 47R on each column */
 static const pin_t led_rows[4] = { {PC, 0}, {PA, 5}, {PB, 3}, {PB, 15} };
 static const pin_t led_cols[4] = { {PB, 1}, {PA, 6}, {PA, 3}, {PA, 1} };
 
-static volatile uint32_t *const lcd_data[4] = {
+/* Keys pull low when pressed: PC14 is their common line. */
+static const pin_t key_common = { PC, 14 };
+static const pin_t keys[23] = {
+  {PC, 2}, {PD, 15}, {PE, 0}, {PC, 7},
+  {PC, 3}, {PB, 11}, {PD, 8}, {PC, 10},
+  {PC, 4}, {PD, 13}, {PB, 10}, {PC, 8},
+  {PC, 5}, {PB, 12}, {PB, 9}, {PC, 6},
+  {PC, 1}, {PD, 14}, {PE, 1}, /* sound, pattern, bpm */
+  {PC, 12}, {PC, 11}, {PC, 9}, {PE, 3}, /* solo, FX, play, write */
+};
+
+static volatile uint32_t *const lcd_data_low[4] = {
   &LCD->SEGD0L, &LCD->SEGD1L, &LCD->SEGD2L, &LCD->SEGD3L
 };
+static volatile uint32_t *const lcd_data_high[4] = {
+  &LCD->SEGD0H, &LCD->SEGD1H, &LCD->SEGD2H, &LCD->SEGD3H
+};
+static uint32_t lcd_frame_low[4], lcd_frame_high[4];
 
 /* A-G bits for 0-9 */
 static const uint8_t digit_font[10] = {
@@ -58,15 +82,86 @@ void board_init(void)
   }
 }
 
-/* 32Hz frame, 1/3 bias, quadruplex, boosted to about 3.26V: the page's measured stock setup,
- * except for running from the LFRCO instead of the 32kHz crystal. */
+void led_scan_start(void)
+{
+  CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_TIMER1;
+  TIMER1->TOP = LED_OFF_US * cpu_mhz;
+  TIMER1->IEN = TIMER_IEN_OF;
+  NVIC_SetPriority(TIMER1_IRQn, 2);
+  NVIC_EnableIRQ(TIMER1_IRQn);
+  TIMER1->CMD = TIMER_CMD_START;
+}
+
+void TIMER1_IRQHandler(void)
+{
+  static int row, lit;
+
+  TIMER1->IFC = TIMER_IFC_OF;
+  if (lit) {
+    pin_low(led_rows[row]);
+    for (int col = 0; col < 4; col++) {
+      pin_high(led_cols[col]);
+    }
+    TIMER1->TOP = LED_OFF_US * cpu_mhz;
+    lit = 0;
+    return;
+  }
+  row = (row + 1) & 3;
+  uint32_t bits = (led_mask >> (row * 4)) & 0xf;
+  for (int col = 0; col < 4; col++) {
+    if (bits & (1UL << col)) {
+      pin_low(led_cols[col]);
+    }
+  }
+  pin_high(led_rows[row]);
+  TIMER1->TOP = LED_ON_US * cpu_mhz;
+  lit = 1;
+}
+
+void keys_init(void)
+{
+  pin_low(key_common);
+  pin_mode(key_common, MODE_PUSHPULL);
+  for (int i = 0; i < 23; i++) {
+    pin_high(keys[i]); /* with INPUTPULL, a high output register selects pull-up */
+    pin_mode(keys[i], MODE_INPUT_PULL);
+  }
+}
+
+uint32_t keys_read(void)
+{
+  static uint32_t stable, last;
+  static int count;
+  uint32_t raw = 0;
+
+  for (int i = 0; i < 23; i++) {
+    if (!pin_read(keys[i])) {
+      raw |= 1UL << i;
+    }
+  }
+  if (raw != last) {
+    last = raw;
+    count = 0;
+  } else if (count < KEY_DEBOUNCE_MS && ++count == KEY_DEBOUNCE_MS) {
+    stable = raw;
+  }
+  return stable;
+}
+
+/* 32Hz frame, 1/3 bias, quadruplex, boosted to about 3.26V: the page's measured stock setup.
+ * LFACLK comes from the 32kHz watch crystal, or the LFRCO if the crystal won't start. */
 void lcd_init(void)
 {
-  CMU->OSCENCMD = CMU_OSCENCMD_LFRCOEN;
+  CMU->OSCENCMD = CMU_OSCENCMD_LFRCOEN | CMU_OSCENCMD_LFXOEN;
   while (!(CMU->STATUS & CMU_STATUS_LFRCORDY)) {
   }
+  for (int ms = 0; ms < LF_CRYSTAL_TIMEOUT_MS && !lf_crystal_ok; ms++) {
+    lf_crystal_ok = (CMU->STATUS & CMU_STATUS_LFXORDY) != 0;
+    delay_us(1000);
+  }
   CMU->HFCORECLKEN0 |= CMU_HFCORECLKEN0_LE;
-  CMU->LFCLKSEL = (CMU->LFCLKSEL & ~_CMU_LFCLKSEL_LFA_MASK) | CMU_LFCLKSEL_LFA_LFRCO;
+  CMU->LFCLKSEL = (CMU->LFCLKSEL & ~_CMU_LFCLKSEL_LFA_MASK)
+                  | (lf_crystal_ok ? CMU_LFCLKSEL_LFA_LFXO : CMU_LFCLKSEL_LFA_LFRCO);
 
   /* 32768 / 64 / 2 = 256Hz, so 8 x 4ms per frame */
   while (CMU->SYNCBUSY & CMU_SYNCBUSY_LFAPRESC0) {
@@ -95,23 +190,51 @@ void lcd_init(void)
   LCD->CTRL |= LCD_CTRL_EN;
 }
 
-void lcd_show(int value)
+void lcd_clear(void)
+{
+  for (int com = 0; com < 4; com++) {
+    lcd_frame_low[com] = 0;
+    lcd_frame_high[com] = 0;
+  }
+}
+
+void lcd_cell(int com, int seg, int on)
+{
+  uint32_t *frame = (seg < 32) ? lcd_frame_low : lcd_frame_high;
+  uint32_t bit = 1UL << (seg & 31);
+  if (on) {
+    frame[com] |= bit;
+  } else {
+    frame[com] &= ~bit;
+  }
+}
+
+void lcd_digits(int value)
 {
   int digits[3] = { value / 100 % 10, value / 10 % 10, value % 10 };
-  uint32_t seg[4] = { 0, 0, 0, 0 };
 
   for (int d = 0; d < 3; d++) {
     for (int s = 0; s < 7; s++) {
-      if (digit_font[digits[d]] & (1 << s)) {
-        seg[digit_map[d][s].com] |= 1UL << digit_map[d][s].seg;
-      }
+      lcd_cell(digit_map[d][s].com, digit_map[d][s].seg, digit_font[digits[d]] & (1 << s));
     }
   }
+}
+
+void lcd_flush(void)
+{
   while (LCD->SYNCBUSY) {
   }
   LCD->FREEZE = LCD_FREEZE_REGFREEZE_FREEZE;
   for (int com = 0; com < 4; com++) {
-    *lcd_data[com] = seg[com];
+    *lcd_data_low[com] = lcd_frame_low[com];
+    *lcd_data_high[com] = lcd_frame_high[com];
   }
   LCD->FREEZE = LCD_FREEZE_REGFREEZE_UPDATE;
+}
+
+void lcd_show(int value)
+{
+  lcd_clear();
+  lcd_digits(value);
+  lcd_flush();
 }

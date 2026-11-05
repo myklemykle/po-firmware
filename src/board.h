@@ -19,6 +19,7 @@ enum { PA, PB, PC, PD, PE, PF };
 #define MODE_WIREDAND_PULLUP GPIO_P_MODEL_MODE0_WIREDANDPULLUP
 
 extern uint32_t cpu_mhz; /* for delay_us; 14 at reset */
+extern int lf_crystal_ok; /* set by lcd_init: LFACLK runs from the 32kHz crystal, else LFRCO */
 
 void board_init(void);
 void delay_us(uint32_t us);
@@ -32,7 +33,27 @@ void pin_mode(pin_t p, uint32_t mode);
 void led_on(int led);
 void led_off(int led);
 
+/* Or scan them from a timer interrupt: bit N of led_mask lights LED N. */
+extern volatile uint16_t led_mask;
+void led_scan_start(void);
+
+/* Keys, as bits: 0-15 are the numbered keys. */
+#define KEY_SOUND (1UL << 16)
+#define KEY_PATTERN (1UL << 17)
+#define KEY_BPM (1UL << 18)
+#define KEY_SOLO (1UL << 19)
+#define KEY_FX (1UL << 20)
+#define KEY_PLAY (1UL << 21)
+#define KEY_WRITE (1UL << 22)
+void keys_init(void);
+uint32_t keys_read(void); /* debounced; call about once per ms */
+
 void lcd_init(void);
-void lcd_show(int value); /* 000-999 on the three digits */
+void lcd_show(int value); /* clear the screen and show 000-999 */
+/* Or build up a frame: cells are COM, SEG pairs from po24_lcd.h. */
+void lcd_clear(void);
+void lcd_cell(int com, int seg, int on);
+void lcd_digits(int value);
+void lcd_flush(void);
 
 #endif
