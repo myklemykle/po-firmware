@@ -2,7 +2,7 @@
  *
  *   number keys          play a sound and select it
  *   write                toggle write mode, where number keys toggle that step for the sound
- *   write held + number  while playing, record that sound on the step under the cursor
+ *   write held + number  while playing, record that sound on the nearest step
  *   play                 start or stop
  *   pattern + number     pick a pattern, at the end of the bar if playing
  *   pattern + write      clear the pattern
@@ -66,7 +66,8 @@ static volatile uint16_t fired; /* sounds triggered, for the display to pick up 
 static int write_mode;
 static int bpm = 120;
 
-static uint32_t next_tick, tick_fraction;
+static uint32_t step_start_tick, next_tick, tick_fraction;
+static volatile uint16_t skip_next_step; /* sounds just tapped in, not to play again right away */
 static volatile uint32_t ticks_per_step_q8;
 static volatile uint32_t tone_samples;
 static volatile int swing; /* percent */
@@ -148,6 +149,7 @@ static void schedule_next_step(void)
   uint32_t share = (step & 1) ? 100U - (uint32_t)swing : 100U + (uint32_t)swing;
   uint32_t gap = (uint32_t)(((uint64_t)ticks_per_step_q8 * share) / 100U);
 
+  step_start_tick = next_tick;
   tick_fraction += gap;
   next_tick = (next_tick + (tick_fraction >> 8)) & _RTC_CNT_MASK;
   tick_fraction &= 0xff;
@@ -161,7 +163,8 @@ static void schedule_next_step(void)
 
 static void fire_step(void)
 {
-  uint16_t bits = patterns[pattern][step];
+  uint16_t bits = patterns[pattern][step] & (uint16_t)~skip_next_step;
+  skip_next_step = 0;
   for (int s = 0; s < SOUNDS; s++) {
     if (bits & (1U << s)) {
       trigger(s);
@@ -188,6 +191,7 @@ static void start(void)
   NVIC_DisableIRQ(RTC_IRQn);
   pattern = next_pattern;
   step = 0;
+  skip_next_step = 0;
   tick_fraction = 0;
   next_tick = RTC->CNT;
   schedule_next_step();
@@ -261,10 +265,30 @@ static void cycle_bpm_preset(void)
   set_bpm(presets[0]);
 }
 
+/* Add a sound to the step nearest now, in time, so that this stays right with swing. A tap
+ * rounded forward has already played, so the cursor skips it when it gets there. */
+static void record_live(int key)
+{
+  __disable_irq();
+  uint32_t elapsed = (RTC->CNT - step_start_tick) & _RTC_CNT_MASK;
+  uint32_t gap = (next_tick - step_start_tick) & _RTC_CNT_MASK;
+  int target_step = step;
+  int target_pattern = pattern;
+  if (elapsed * 2 >= gap) {
+    target_step = (step + 1) % STEPS;
+    if (target_step == 0) {
+      target_pattern = next_pattern;
+    }
+    skip_next_step |= (uint16_t)(1U << key);
+  }
+  patterns[target_pattern][target_step] |= (uint16_t)(1U << key);
+  __enable_irq();
+}
+
 static void number_key(int key, uint32_t held, int *write_used)
 {
   if (playing && (held & KEY_WRITE)) {
-    patterns[pattern][step] |= 1U << key;
+    record_live(key);
     sound = key;
     trigger(key);
     *write_used = 1;
