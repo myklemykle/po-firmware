@@ -1,6 +1,7 @@
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 128K
+  /* 128K on the smallest part, less the 16K top for saved patterns (see patstore.c) */
+  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 112K
   RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 32K
 }
 
@@ -18,6 +19,7 @@ SECTIONS
   .data :
   {
     __data_start = .;
+    *(.ramfunc*)
     *(.data*)
     . = ALIGN(4);
     __data_end = .;

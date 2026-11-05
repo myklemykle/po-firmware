@@ -11,20 +11,21 @@
  *   bpm + right knob     set the swing, shown as 0-95
  *   bpm + number         set the volume
  *
- * Patterns live in RAM, so they're lost at power off. Tempo comes from the 32kHz watch crystal.
- * If it won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate
- * LFRCO.
+ * Stopping saves any pattern changes to flash, with the floppy disk lit on the LCD meanwhile. If
+ * saving fails, the LCD shows 960 for a moment. Tempo comes from the 32kHz watch crystal. If it
+ * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
  */
 #ifndef MODEL_PO24
 #error "groove uses the PO-24 LCD map"
 #endif
 
 #include "audio.h"
+#include "patstore.h"
 #include "po24_lcd.h"
 #include "sine_table.h"
 
-#define STEPS 16
-#define PATTERNS 16
+#define STEPS STORE_STEPS
+#define PATTERNS STORE_PATTERNS
 #define SOUNDS 16
 #define VOICES 4
 
@@ -33,6 +34,8 @@
 #define BPM_MAX 240
 
 #define FRAME_MS 33
+#define SAVE_FADE_MS 150 /* longer than any tone still ringing at stop */
+#define SAVE_SHOW_MS 300 /* the write is far quicker than the LCD could show */
 #define MESSAGE_MS 1000
 #define KNOB_MS 20
 #define KNOB_MOVED 80 /* out of 4095, to ignore noise until it's really turned */
@@ -73,6 +76,7 @@ static voice_t voices[VOICES];
 
 static uint8_t bar_heights[8], eq_a, eq_b;
 static int message_ms, message_value;
+static int saving;
 
 int16_t audio_render(void)
 {
@@ -324,6 +328,7 @@ static void draw_frame(void)
   lcd_cell(CELL_BK, 1);
   lcd_cell(CELL_PL, playing);
   lcd_cell(CELL_RC, write_mode);
+  lcd_cell(CELL_DK, saving);
   lcd_cell(CELL_HH, bpm < 100);
   lcd_cell(CELL_DC, bpm >= 100 && bpm < 130);
   lcd_cell(CELL_TH, bpm >= 130);
@@ -366,9 +371,27 @@ static void draw_frame(void)
     lcd_cell(CELL_W2, !(now & 1));
     lcd_cell(CELL_SP, new_sounds != 0);
     lcd_cell(CELL_TP, beat & 1);
-    lcd_cell(CELL_DK, !(beat & 1));
   }
   lcd_flush();
+}
+
+/* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
+static void save_changes(void)
+{
+  if (!patstore_changed(patterns)) {
+    return;
+  }
+  saving = 1;
+  draw_frame();
+  for (int i = 0; i < 16; i++) {
+    led_level[i] = LED_OFF;
+  }
+  delay_us(SAVE_FADE_MS * 1000);
+  if (patstore_save(patterns)) {
+    show_message(960);
+  }
+  delay_us((SAVE_SHOW_MS - SAVE_FADE_MS) * 1000);
+  saving = 0;
 }
 
 int main(void)
@@ -391,6 +414,7 @@ int main(void)
     high_steps[s] = audio_phase_step(dtmf_high[s % 4]);
     voices[s % VOICES].sound = -1;
   }
+  patstore_load(patterns);
   adc_init();
   set_bpm(bpm);
   rtc_init();
@@ -412,6 +436,7 @@ int main(void)
     if (pressed & KEY_PLAY) {
       if (playing) {
         playing = 0;
+        save_changes();
       } else {
         start();
       }

@@ -20,6 +20,9 @@ SOURCES := src/$(APP).c src/board.c src/startup.c
 ifneq ($(APP),potest)
 SOURCES += src/audio.c
 endif
+ifeq ($(APP),groove)
+SOURCES += src/patstore.c
+endif
 
 $(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld Makefile
 	mkdir -p $(BUILD)
