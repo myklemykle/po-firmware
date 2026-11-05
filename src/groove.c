@@ -8,6 +8,7 @@
  *   sound + number       select a sound
  *   bpm                  cycle tempo presets
  *   bpm + left knob      set the tempo
+ *   bpm + right knob     set the swing, shown as 0-95
  *   bpm + number         set the volume
  *
  * Patterns live in RAM, so they're lost at power off. Tempo comes from the 32kHz watch crystal.
@@ -35,10 +36,12 @@
 #define MESSAGE_MS 1000
 #define KNOB_MS 20
 #define KNOB_MOVED 80 /* out of 4095, to ignore noise until it's really turned */
+#define SWING_MAX 95 /* percent of a step that even-numbered steps get delayed */
+#define MIN_STEP_TICKS 8 /* COMP0 takes a few ticks to sync, so never schedule closer than this */
 
-/* Decays by 1/4096 per sample: a time constant of about 87ms. */
-#define VOICE_AMP (8192L << 8)
-#define VOICE_DECAY_SHIFT 12
+/* Tones are flat and ring for half a step, with a fade of about 1.4ms at each end to avoid clicks. */
+#define VOICE_AMP 8192
+#define VOICE_FADE_PER_SAMPLE 128
 
 /* Sounds are laid out 4x4 like a DTMF keypad. */
 static const uint16_t dtmf_low[4] = { 697, 770, 852, 941 };
@@ -57,9 +60,12 @@ static int bpm = 120;
 
 static uint32_t next_tick, tick_fraction;
 static volatile uint32_t ticks_per_step_q8;
+static volatile uint32_t tone_samples;
+static volatile int swing; /* percent */
 
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
+  uint32_t samples_left;
   int32_t amp;
   int sound;
 } voice_t;
@@ -74,13 +80,20 @@ int16_t audio_render(void)
 
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
-    if (v->amp > 0) {
-      int32_t tone = (sine_table[v->low_phase >> 24] + sine_table[v->high_phase >> 24]) / 2;
-      mix += (tone * (v->amp >> 8)) >> 15;
-      v->low_phase += v->low_step;
-      v->high_phase += v->high_step;
-      v->amp -= (v->amp >> VOICE_DECAY_SHIFT) + 1;
+    if (v->samples_left > 0) {
+      v->samples_left--;
+      if (v->amp < VOICE_AMP) {
+        v->amp += VOICE_FADE_PER_SAMPLE;
+      }
+    } else if (v->amp > 0) {
+      v->amp -= VOICE_FADE_PER_SAMPLE;
+    } else {
+      continue;
     }
+    int32_t tone = (sine_table[v->low_phase >> 24] + sine_table[v->high_phase >> 24]) / 2;
+    mix += (tone * v->amp) >> 15;
+    v->low_phase += v->low_step;
+    v->high_phase += v->high_step;
   }
   return (int16_t)mix;
 }
@@ -104,7 +117,7 @@ static void trigger(int s)
   v->sound = s;
   v->low_step = low_steps[s];
   v->high_step = high_steps[s];
-  v->amp = VOICE_AMP;
+  v->samples_left = tone_samples;
   fired |= 1U << s;
   __enable_irq();
 }
@@ -114,13 +127,22 @@ static void set_bpm(int value)
   bpm = value;
   /* Sixteenth notes: LF_HZ * 60 / (bpm * 4), in 1/256 ticks so that tempos stay exact on average */
   ticks_per_step_q8 = (LF_HZ * 15 * 256) / (uint32_t)bpm;
+  tone_samples = (SAMPLE_RATE * 15U / (uint32_t)bpm) / 2;
 }
 
+/* Swing delays the even-numbered steps, which are odd here since step counts from 0: the gap
+ * before one grows by the swing and the gap after it shrinks by the same amount. */
 static void schedule_next_step(void)
 {
-  tick_fraction += ticks_per_step_q8;
+  uint32_t share = (step & 1) ? 100U - (uint32_t)swing : 100U + (uint32_t)swing;
+  uint32_t gap = (uint32_t)(((uint64_t)ticks_per_step_q8 * share) / 100U);
+
+  tick_fraction += gap;
   next_tick = (next_tick + (tick_fraction >> 8)) & _RTC_CNT_MASK;
   tick_fraction &= 0xff;
+  if (((next_tick - RTC->CNT) & _RTC_CNT_MASK) < MIN_STEP_TICKS) {
+    next_tick = (RTC->CNT + MIN_STEP_TICKS) & _RTC_CNT_MASK;
+  }
   while (RTC->SYNCBUSY & RTC_SYNCBUSY_COMP0) {
   }
   RTC->COMP0 = next_tick;
@@ -179,16 +201,19 @@ static void rtc_init(void)
   NVIC_EnableIRQ(RTC_IRQn);
 }
 
-/* Knobs are voltage dividers. Left is PD5 on ADC channel 5; right is PD4, channel 4. */
+/* Knobs are voltage dividers. */
+#define KNOB_LEFT ADC_SINGLECTRL_INPUTSEL_CH5 /* PD5 */
+#define KNOB_RIGHT ADC_SINGLECTRL_INPUTSEL_CH4 /* PD4 */
+
 static void adc_init(void)
 {
   CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_ADC0;
   ADC0->CTRL = (47UL << _ADC_CTRL_TIMEBASE_SHIFT) | (3UL << _ADC_CTRL_PRESC_SHIFT); /* 12MHz */
 }
 
-static int knob_left(void)
+static int knob_read(uint32_t knob)
 {
-  ADC0->SINGLECTRL = ADC_SINGLECTRL_INPUTSEL_CH5 | ADC_SINGLECTRL_RES_12BIT
+  ADC0->SINGLECTRL = knob | ADC_SINGLECTRL_RES_12BIT
                      | ADC_SINGLECTRL_REF_VDD | ADC_SINGLECTRL_AT_32CYCLES;
   ADC0->CMD = ADC_CMD_SINGLESTART;
   while (!(ADC0->STATUS & ADC_STATUS_SINGLEDV)) {
@@ -241,31 +266,35 @@ static void number_key(int key, uint32_t held)
   }
 }
 
+/* Set notes are low and the cursor is medium; high is too bright for everyday use. Holding a
+ * modifier swaps the pattern for its value, keeping the cursor running. */
 static void update_leds(uint32_t held)
 {
-  uint16_t mask = 0;
+  uint8_t levels[16] = { 0 };
 
   if (held & KEY_BPM) {
-    mask = 1U << audio_volume();
+    for (int i = 0; i <= audio_volume(); i++) {
+      levels[i] = LED_LOW;
+    }
   } else if (held & KEY_PATTERN) {
-    mask = 1U << next_pattern;
+    levels[next_pattern] = LED_LOW;
   } else if (held & KEY_SOUND) {
-    mask = 1U << sound;
-  } else if (write_mode) {
+    levels[sound] = LED_LOW;
+  } else if (write_mode || playing) {
     for (int i = 0; i < STEPS; i++) {
       if (patterns[pattern][i] & (1U << sound)) {
-        mask |= 1U << i;
+        levels[i] = LED_LOW;
       }
     }
-    if (playing) {
-      mask ^= 1U << step;
-    }
-  } else if (playing) {
-    mask = 1U << step;
   } else {
-    mask = 1U << sound;
+    levels[sound] = LED_LOW;
   }
-  led_mask = mask;
+  if (playing) {
+    levels[step] = LED_MED;
+  }
+  for (int i = 0; i < 16; i++) {
+    led_level[i] = levels[i];
+  }
 }
 
 /* Make the LCD dance. Top two grid rows show the pattern with an inverted playhead; the bottom
@@ -346,7 +375,8 @@ int main(void)
 {
   uint32_t last_keys = 0;
   int frame_ms = 0, knob_ms = 0;
-  int bpm_used = 0, knob_start = 0;
+  int bpm_used = 0;
+  int left_start = 0, right_start = 0, left_live = 0, right_live = 0;
 
   board_init();
   lcd_init();
@@ -397,15 +427,26 @@ int main(void)
     }
     if (pressed & KEY_BPM) {
       bpm_used = 0;
-      knob_start = knob_left();
+      left_live = right_live = 0;
+      left_start = knob_read(KNOB_LEFT);
+      right_start = knob_read(KNOB_RIGHT);
     }
     if ((keys & KEY_BPM) && ++knob_ms >= KNOB_MS) {
-      int knob = knob_left();
+      int left = knob_read(KNOB_LEFT), right = knob_read(KNOB_RIGHT);
       knob_ms = 0;
-      if (bpm_used >= 2 || knob > knob_start + KNOB_MOVED || knob < knob_start - KNOB_MOVED) {
-        bpm_used = 2; /* from here the knob tracks directly */
-        set_bpm(BPM_MIN + knob * (BPM_MAX - BPM_MIN) / 4095);
+      /* A knob takes over once it's really turned, so holding BPM doesn't jump the setting. */
+      left_live |= left > left_start + KNOB_MOVED || left < left_start - KNOB_MOVED;
+      right_live |= right > right_start + KNOB_MOVED || right < right_start - KNOB_MOVED;
+      if (left_live) {
+        bpm_used = 1;
+        set_bpm(BPM_MIN + left * (BPM_MAX - BPM_MIN) / 4095);
         show_message(bpm);
+      }
+      if (right_live) {
+        bpm_used = 1;
+        /* Squared, so the musical low range gets most of the twist: half turn is about 24. */
+        swing = (int)((uint32_t)right * (uint32_t)right / 4095U * SWING_MAX / 4095U);
+        show_message(swing);
       }
     }
     if ((released & KEY_BPM) && !bpm_used) {

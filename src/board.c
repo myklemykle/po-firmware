@@ -4,13 +4,16 @@
 #define LF_CRYSTAL_TIMEOUT_MS 3000
 #define KEY_DEBOUNCE_MS 3
 
-/* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs. */
-#define LED_ON_US 40
-#define LED_OFF_US 210
+/* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs.
+ * Pulse lengths set brightness, close to the stock firmware's 3/16/42us. */
+#define LED_LOW_US 4
+#define LED_MED_US 16
+#define LED_HIGH_US 40
+#define LED_ROW_US 250
 
 uint32_t cpu_mhz = 14;
 int lf_crystal_ok;
-volatile uint16_t led_mask;
+volatile uint8_t led_level[16];
 
 /* row high + column low lights an LED; 47R on each column */
 static const pin_t led_rows[4] = { {PC, 0}, {PA, 5}, {PB, 3}, {PB, 15} };
@@ -85,37 +88,68 @@ void board_init(void)
 void led_scan_start(void)
 {
   CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_TIMER1;
-  TIMER1->TOP = LED_OFF_US * cpu_mhz;
+  TIMER1->TOP = LED_ROW_US * cpu_mhz;
   TIMER1->IEN = TIMER_IEN_OF;
   NVIC_SetPriority(TIMER1_IRQn, 2);
   NVIC_EnableIRQ(TIMER1_IRQn);
   TIMER1->CMD = TIMER_CMD_START;
 }
 
-void TIMER1_IRQHandler(void)
+/* Interrupts can delay this past the new period, and the counter would then run all the way
+ * around, leaving the row stuck for over a millisecond. Expire it instead. */
+static void led_timer_next(uint32_t us)
 {
-  static int row, lit;
+  uint32_t ticks = us * cpu_mhz;
 
-  TIMER1->IFC = TIMER_IFC_OF;
-  if (lit) {
-    pin_low(led_rows[row]);
-    for (int col = 0; col < 4; col++) {
+  TIMER1->TOP = ticks;
+  if (TIMER1->CNT >= ticks) {
+    TIMER1->CNT = ticks - 1;
+  }
+}
+
+static void led_cols_off(const uint8_t *levels, int level)
+{
+  for (int col = 0; col < 4; col++) {
+    if (levels[col] == level) {
       pin_high(led_cols[col]);
     }
-    TIMER1->TOP = LED_OFF_US * cpu_mhz;
-    lit = 0;
-    return;
   }
-  row = (row + 1) & 3;
-  uint32_t bits = (led_mask >> (row * 4)) & 0xf;
-  for (int col = 0; col < 4; col++) {
-    if (bits & (1UL << col)) {
-      pin_low(led_cols[col]);
+}
+
+/* One row per pass through the three phases: the columns start together and end by brightness. */
+void TIMER1_IRQHandler(void)
+{
+  static int row, phase;
+  static uint8_t levels[4];
+
+  TIMER1->IFC = TIMER_IFC_OF;
+  if (phase == 0) {
+    row = (row + 1) & 3;
+    for (int col = 0; col < 4; col++) {
+      levels[col] = led_level[row * 4 + col];
+      if (levels[col] != LED_OFF) {
+        pin_low(led_cols[col]);
+      }
     }
+    /* The low pulse is too short for its own interrupt, and it must not be stretched by audio.
+     * This masks interrupts for less than one I2S frame, so audio can't underrun. */
+    __disable_irq();
+    pin_high(led_rows[row]);
+    delay_us(LED_LOW_US);
+    led_cols_off(levels, LED_LOW);
+    __enable_irq();
+    led_timer_next(LED_MED_US - LED_LOW_US);
+    phase = 1;
+  } else if (phase == 1) {
+    led_cols_off(levels, LED_MED);
+    led_timer_next(LED_HIGH_US - LED_MED_US);
+    phase = 2;
+  } else {
+    led_cols_off(levels, LED_HIGH);
+    pin_low(led_rows[row]);
+    led_timer_next(LED_ROW_US - LED_HIGH_US);
+    phase = 0;
   }
-  pin_high(led_rows[row]);
-  TIMER1->TOP = LED_ON_US * cpu_mhz;
-  lit = 1;
 }
 
 void keys_init(void)

@@ -33,8 +33,9 @@ void pin_mode(pin_t p, uint32_t mode);
 void led_on(int led);
 void led_off(int led);
 
-/* Or scan them from a timer interrupt: bit N of led_mask lights LED N. */
-extern volatile uint16_t led_mask;
+/* Or scan them from a timer interrupt, each at its own brightness. */
+enum { LED_OFF, LED_LOW, LED_MED, LED_HIGH };
+extern volatile uint8_t led_level[16];
 void led_scan_start(void);
 
 /* Keys, as bits: 0-15 are the numbered keys. */
