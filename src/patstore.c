@@ -7,8 +7,9 @@
  * are rated for 20,000 erases.
  *
  * Records are one word each: value (16 bits), pattern (4), step (4), CRC-8 of those. A record
- * cut short by power loss fails its CRC and is skipped. A setting uses the pattern field for its
- * number, and a different CRC seed tells the two kinds apart.
+ * cut short by power loss fails its CRC and is skipped. A setting uses the pattern and step
+ * fields for its number, low bits in the pattern field, and a different CRC seed tells the two
+ * kinds apart.
  */
 #include "patstore.h"
 
@@ -133,8 +134,11 @@ void patstore_load(store_t *store)
       uint16_t value = (uint16_t)(record >> 16);
       if (record_crc(body, PATTERN_CRC_SEED) == crc) {
         saved.patterns[field][(record >> 8) & 0xf] = value;
-      } else if (record_crc(body, SETTING_CRC_SEED) == crc && field < STORE_SETTINGS) {
-        saved.settings[field] = value;
+      } else if (record_crc(body, SETTING_CRC_SEED) == crc) {
+        uint32_t setting = field | (((record >> 8) & 0xf) << 4);
+        if (setting < STORE_SETTINGS) {
+          saved.settings[setting] = value;
+        }
       }
     }
     next_word = word;
@@ -187,7 +191,8 @@ static int start_new_page(const store_t *store)
   }
   for (int i = 0; i < STORE_SETTINGS; i++) {
     uint16_t value = store->settings[i];
-    if (value != 0 && write_checked(&p[word++], make_record(i, 0, value, SETTING_CRC_SEED))) {
+    if (value != 0
+        && write_checked(&p[word++], make_record(i & 0xf, i >> 4, value, SETTING_CRC_SEED))) {
       return -1;
     }
   }
@@ -216,7 +221,7 @@ static int append_changes(const store_t *store)
   for (int i = 0; i < STORE_SETTINGS; i++) {
     uint16_t value = store->settings[i];
     if (value != saved.settings[i]
-        && write_checked(&p[next_word++], make_record(i, 0, value, SETTING_CRC_SEED))) {
+        && write_checked(&p[next_word++], make_record(i & 0xf, i >> 4, value, SETTING_CRC_SEED))) {
       return -1;
     }
   }

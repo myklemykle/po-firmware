@@ -4,7 +4,9 @@
  *   write                toggle write mode, where number keys toggle that step for the sound
  *   write held + number  while playing, record that sound on the nearest step
  *   play                 start or stop
- *   pattern + number     pick a pattern, at the end of the bar if playing
+ *   pattern + numbers    make a chain: the first press in a hold starts a new one, and each
+ *                        press adds a pattern. Playback loops the chain. While playing, it
+ *                        takes over at the end of the bar. Picking one pattern is a chain of one.
  *   pattern + write      clear the pattern
  *   sound + number       select a sound
  *   bpm                  cycle tempo presets
@@ -12,7 +14,7 @@
  *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
  *
- * Stopping saves any changes to the patterns, tempo, swing or selected pattern to flash, with the
+ * Stopping saves any changes to the patterns, tempo, swing or chain to flash, with the
  * floppy disk lit on the LCD meanwhile. If saving fails, the LCD shows 960 for a moment, or 961 if
  * the supply is too low to write safely. Tempo comes from the 32kHz watch crystal. If it
  * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
@@ -55,10 +57,15 @@ static const uint16_t dtmf_high[4] = { 1209, 1336, 1477, 1633 };
 static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
 
 /* Each step holds a bit per sound. */
-enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN };
+enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN, SETTING_CHAIN_LENGTH, SETTING_CHAIN };
 static store_t store;
 #define patterns store.patterns
-static uint8_t pattern, next_pattern, sound;
+static uint8_t pattern, sound;
+
+#define CHAIN_MAX (STORE_SETTINGS - SETTING_CHAIN)
+static uint8_t chain[CHAIN_MAX];
+static int chain_length = 1, chain_position;
+static int chain_restart; /* a new chain starts at the end of this bar */
 
 static volatile int playing;
 static volatile int step;
@@ -172,6 +179,12 @@ static void fire_step(void)
   }
 }
 
+/* Which chain position plays after this bar. */
+static int next_chain_position(void)
+{
+  return chain_restart ? 0 : (chain_position + 1) % chain_length;
+}
+
 void RTC_IRQHandler(void)
 {
   RTC->IFC = RTC_IFC_COMP0;
@@ -180,7 +193,9 @@ void RTC_IRQHandler(void)
   }
   step = (step + 1) % STEPS;
   if (step == 0) {
-    pattern = next_pattern;
+    chain_position = next_chain_position();
+    chain_restart = 0;
+    pattern = chain[chain_position];
   }
   fire_step();
   schedule_next_step();
@@ -189,7 +204,9 @@ void RTC_IRQHandler(void)
 static void start(void)
 {
   NVIC_DisableIRQ(RTC_IRQn);
-  pattern = next_pattern;
+  chain_position = 0;
+  chain_restart = 0;
+  pattern = chain[0];
   step = 0;
   skip_next_step = 0;
   tick_fraction = 0;
@@ -277,7 +294,7 @@ static void record_live(int key)
   if (elapsed * 2 >= gap) {
     target_step = (step + 1) % STEPS;
     if (target_step == 0) {
-      target_pattern = next_pattern;
+      target_pattern = chain[next_chain_position()];
     }
     skip_next_step |= (uint16_t)(1U << key);
   }
@@ -285,7 +302,28 @@ static void record_live(int key)
   __enable_irq();
 }
 
-static void number_key(int key, uint32_t held, int *write_used)
+static void chain_add(int key, int starting_new)
+{
+  __disable_irq();
+  if (starting_new) {
+    chain_length = 0;
+    chain_restart = 1;
+  }
+  if (chain_length < CHAIN_MAX) {
+    chain[chain_length++] = (uint8_t)key;
+  }
+  if (chain_position >= chain_length) {
+    chain_position = 0;
+  }
+  __enable_irq();
+  if (!playing) {
+    chain_position = 0;
+    chain_restart = 0;
+    pattern = chain[0];
+  }
+}
+
+static void number_key(int key, uint32_t held, int *write_used, int *chain_started)
 {
   if (playing && (held & KEY_WRITE)) {
     record_live(key);
@@ -296,10 +334,8 @@ static void number_key(int key, uint32_t held, int *write_used)
     audio_set_volume(key);
     show_message(key + 1);
   } else if (held & KEY_PATTERN) {
-    next_pattern = key;
-    if (!playing) {
-      pattern = key;
-    }
+    chain_add(key, !*chain_started);
+    *chain_started = 1;
     show_message(key + 1);
   } else if (held & KEY_SOUND) {
     sound = key;
@@ -327,7 +363,10 @@ static void update_leds(uint32_t held)
       levels[i] = LED_LOW;
     }
   } else if (held & KEY_PATTERN) {
-    levels[next_pattern] = LED_LOW;
+    for (int i = 0; i < chain_length; i++) {
+      levels[chain[i]] = LED_LOW;
+    }
+    levels[pattern] = LED_MED;
   } else if (held & KEY_SOUND) {
     levels[sound] = LED_LOW;
   } else if (write_mode || playing) {
@@ -426,7 +465,11 @@ static void save_changes(void)
 {
   store.settings[SETTING_BPM] = (uint16_t)bpm;
   store.settings[SETTING_SWING] = (uint16_t)swing;
-  store.settings[SETTING_PATTERN] = next_pattern;
+  store.settings[SETTING_PATTERN] = chain[0];
+  store.settings[SETTING_CHAIN_LENGTH] = (uint16_t)chain_length;
+  for (int i = 0; i < CHAIN_MAX; i++) {
+    store.settings[SETTING_CHAIN + i] = (i < chain_length) ? chain[i] : 0;
+  }
   if (!patstore_changed(&store)) {
     return;
   }
@@ -452,7 +495,7 @@ int main(void)
 {
   uint32_t last_keys = 0;
   int frame_ms = 0, knob_ms = 0;
-  int bpm_used = 0, write_used = 0;
+  int bpm_used = 0, write_used = 0, chain_started = 0;
   int left_start = 0, right_start = 0, left_live = 0, right_live = 0;
 
   board_init();
@@ -475,9 +518,15 @@ int main(void)
   if (store.settings[SETTING_SWING] <= SWING_MAX) {
     swing = store.settings[SETTING_SWING];
   }
-  if (store.settings[SETTING_PATTERN] < PATTERNS) {
-    pattern = next_pattern = (uint8_t)store.settings[SETTING_PATTERN];
+  /* A log from before chains has only the selected pattern, which makes a chain of one. */
+  chain[0] = (uint8_t)(store.settings[SETTING_PATTERN] % PATTERNS);
+  if (store.settings[SETTING_CHAIN_LENGTH] >= 1 && store.settings[SETTING_CHAIN_LENGTH] <= CHAIN_MAX) {
+    chain_length = store.settings[SETTING_CHAIN_LENGTH];
+    for (int i = 0; i < chain_length; i++) {
+      chain[i] = (uint8_t)(store.settings[SETTING_CHAIN + i] % PATTERNS);
+    }
   }
+  pattern = chain[0];
   adc_init();
   supply_mv = supply_read_mv();
   set_bpm(bpm);
@@ -493,9 +542,12 @@ int main(void)
 
     for (int i = 0; i < 16; i++) {
       if (pressed & (1UL << i)) {
-        number_key(i, keys, &write_used);
+        number_key(i, keys, &write_used, &chain_started);
         bpm_used |= (keys & KEY_BPM) != 0;
       }
+    }
+    if (pressed & KEY_PATTERN) {
+      chain_started = 0;
     }
     if (pressed & KEY_PLAY) {
       if (playing) {

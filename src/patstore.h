@@ -6,7 +6,7 @@
 
 #define STORE_PATTERNS 16
 #define STORE_STEPS 16
-#define STORE_SETTINGS 3 /* the program decides what these mean */
+#define STORE_SETTINGS 68 /* the program decides what these mean; up to 256 */
 
 typedef struct {
   uint16_t patterns[STORE_PATTERNS][STORE_STEPS];
