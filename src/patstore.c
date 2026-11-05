@@ -7,7 +7,8 @@
  * are rated for 20,000 erases.
  *
  * Records are one word each: value (16 bits), pattern (4), step (4), CRC-8 of those. A record
- * cut short by power loss fails its CRC and is skipped.
+ * cut short by power loss fails its CRC and is skipped. A setting uses the pattern field for its
+ * number, and a different CRC seed tells the two kinds apart.
  */
 #include "patstore.h"
 
@@ -19,9 +20,12 @@
 #define BLANK 0xFFFFFFFFUL
 #define FLASH_TIMEOUT 400000
 
+#define PATTERN_CRC_SEED 0
+#define SETTING_CRC_SEED 0xA5
+
 #define RAMFUNC __attribute__((section(".ramfunc"), long_call, noinline))
 
-static uint16_t saved[STORE_PATTERNS][STORE_STEPS];
+static store_t saved;
 static int active_page = -1;
 static uint32_t active_sequence;
 static uint32_t next_word;
@@ -85,9 +89,9 @@ static RAMFUNC int flash_write_word(uint32_t *address, uint32_t value)
   return result;
 }
 
-static uint32_t record_crc(uint32_t body)
+static uint32_t record_crc(uint32_t body, uint32_t seed)
 {
-  uint32_t crc = 0;
+  uint32_t crc = seed;
 
   for (int bit = 31; bit >= 8; bit--) {
     uint32_t in = ((body >> bit) ^ (crc >> 7)) & 1;
@@ -99,10 +103,10 @@ static uint32_t record_crc(uint32_t body)
   return crc;
 }
 
-static uint32_t make_record(int pattern, int step, uint16_t value)
+static uint32_t make_record(int pattern, int step, uint16_t value, uint32_t seed)
 {
   uint32_t body = ((uint32_t)value << 16) | ((uint32_t)pattern << 12) | ((uint32_t)step << 8);
-  return body | record_crc(body);
+  return body | record_crc(body, seed);
 }
 
 static int write_checked(uint32_t *address, uint32_t value)
@@ -110,7 +114,7 @@ static int write_checked(uint32_t *address, uint32_t value)
   return (flash_write_word(address, value) == 0 && *address == value) ? 0 : -1;
 }
 
-void patstore_load(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
+void patstore_load(store_t *store)
 {
   active_page = -1;
   for (int page = 0; page < LOG_PAGES; page++) {
@@ -120,47 +124,45 @@ void patstore_load(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
       active_sequence = p[1];
     }
   }
-  for (int i = 0; i < STORE_PATTERNS; i++) {
-    for (int s = 0; s < STORE_STEPS; s++) {
-      saved[i][s] = 0;
-    }
-  }
   if (active_page >= 0) {
     uint32_t *p = log_page(active_page);
     uint32_t word = HEADER_WORDS;
     for (; word < PAGE_WORDS && p[word] != BLANK; word++) {
-      uint32_t record = p[word];
-      if (record_crc(record & 0xFFFFFF00UL) == (record & 0xff)) {
-        saved[(record >> 12) & 0xf][(record >> 8) & 0xf] = (uint16_t)(record >> 16);
+      uint32_t record = p[word], body = record & 0xFFFFFF00UL, crc = record & 0xff;
+      uint32_t field = (record >> 12) & 0xf;
+      uint16_t value = (uint16_t)(record >> 16);
+      if (record_crc(body, PATTERN_CRC_SEED) == crc) {
+        saved.patterns[field][(record >> 8) & 0xf] = value;
+      } else if (record_crc(body, SETTING_CRC_SEED) == crc && field < STORE_SETTINGS) {
+        saved.settings[field] = value;
       }
     }
     next_word = word;
   }
-  for (int i = 0; i < STORE_PATTERNS; i++) {
-    for (int s = 0; s < STORE_STEPS; s++) {
-      patterns[i][s] = saved[i][s];
-    }
-  }
+  *store = saved;
 }
 
-static int count_changes(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
+static int count_changes(const store_t *store)
 {
   int changes = 0;
 
   for (int i = 0; i < STORE_PATTERNS; i++) {
     for (int s = 0; s < STORE_STEPS; s++) {
-      changes += patterns[i][s] != saved[i][s];
+      changes += store->patterns[i][s] != saved.patterns[i][s];
     }
+  }
+  for (int i = 0; i < STORE_SETTINGS; i++) {
+    changes += store->settings[i] != saved.settings[i];
   }
   return changes;
 }
 
-int patstore_changed(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
+int patstore_changed(const store_t *store)
 {
-  return count_changes(patterns) != 0;
+  return count_changes(store) != 0;
 }
 
-static int start_new_page(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
+static int start_new_page(const store_t *store)
 {
   int page = (active_page + 1) % LOG_PAGES;
   uint32_t *p = log_page(page);
@@ -177,11 +179,16 @@ static int start_new_page(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
   }
   for (int i = 0; i < STORE_PATTERNS; i++) {
     for (int s = 0; s < STORE_STEPS; s++) {
-      if (patterns[i][s] != 0) {
-        if (write_checked(&p[word++], make_record(i, s, patterns[i][s]))) {
-          return -1;
-        }
+      uint16_t value = store->patterns[i][s];
+      if (value != 0 && write_checked(&p[word++], make_record(i, s, value, PATTERN_CRC_SEED))) {
+        return -1;
       }
+    }
+  }
+  for (int i = 0; i < STORE_SETTINGS; i++) {
+    uint16_t value = store->settings[i];
+    if (value != 0 && write_checked(&p[word++], make_record(i, 0, value, SETTING_CRC_SEED))) {
+      return -1;
     }
   }
   if (write_checked(&p[1], sequence) || write_checked(&p[0], PAGE_MAGIC)) {
@@ -193,33 +200,44 @@ static int start_new_page(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
   return 0;
 }
 
-int patstore_save(uint16_t patterns[STORE_PATTERNS][STORE_STEPS])
+static int append_changes(const store_t *store)
 {
-  int changes = count_changes(patterns);
+  uint32_t *p = log_page(active_page);
+
+  for (int i = 0; i < STORE_PATTERNS; i++) {
+    for (int s = 0; s < STORE_STEPS; s++) {
+      uint16_t value = store->patterns[i][s];
+      if (value != saved.patterns[i][s]
+          && write_checked(&p[next_word++], make_record(i, s, value, PATTERN_CRC_SEED))) {
+        return -1;
+      }
+    }
+  }
+  for (int i = 0; i < STORE_SETTINGS; i++) {
+    uint16_t value = store->settings[i];
+    if (value != saved.settings[i]
+        && write_checked(&p[next_word++], make_record(i, 0, value, SETTING_CRC_SEED))) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int patstore_save(const store_t *store)
+{
+  int changes = count_changes(store);
+  int result;
 
   if (changes == 0) {
     return 0;
   }
   if (active_page < 0 || next_word + (uint32_t)changes > PAGE_WORDS) {
-    if (start_new_page(patterns)) {
-      return -1;
-    }
+    result = start_new_page(store);
   } else {
-    uint32_t *p = log_page(active_page);
-    for (int i = 0; i < STORE_PATTERNS; i++) {
-      for (int s = 0; s < STORE_STEPS; s++) {
-        if (patterns[i][s] != saved[i][s]) {
-          if (write_checked(&p[next_word++], make_record(i, s, patterns[i][s]))) {
-            return -1;
-          }
-        }
-      }
-    }
+    result = append_changes(store);
   }
-  for (int i = 0; i < STORE_PATTERNS; i++) {
-    for (int s = 0; s < STORE_STEPS; s++) {
-      saved[i][s] = patterns[i][s];
-    }
+  if (result == 0) {
+    saved = *store;
   }
-  return 0;
+  return result;
 }

@@ -6,12 +6,22 @@
 extern uint32_t __stack_top, __data_load, __data_start, __data_end, __bss_start, __bss_end;
 int main(void);
 
-/* GCC may call this even when freestanding. */
+/* GCC may call these even when freestanding. */
 void *memset(void *dst, int value, size_t len)
 {
   unsigned char *p = dst;
   while (len--) {
     *p++ = (unsigned char)value;
+  }
+  return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t len)
+{
+  unsigned char *d = dst;
+  const unsigned char *s = src;
+  while (len--) {
+    *d++ = *s++;
   }
   return dst;
 }

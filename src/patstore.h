@@ -1,4 +1,4 @@
-/* Patterns saved in internal flash, as a log of changed steps. */
+/* Patterns and a few settings saved in internal flash, as a log of changes. */
 #ifndef PATSTORE_H
 #define PATSTORE_H
 
@@ -6,15 +6,21 @@
 
 #define STORE_PATTERNS 16
 #define STORE_STEPS 16
+#define STORE_SETTINGS 3 /* the program decides what these mean */
 
-/* At boot: fill patterns from flash. They're all zero if nothing's been saved. */
-void patstore_load(uint16_t patterns[STORE_PATTERNS][STORE_STEPS]);
+typedef struct {
+  uint16_t patterns[STORE_PATTERNS][STORE_STEPS];
+  uint16_t settings[STORE_SETTINGS];
+} store_t;
 
-/* Whether patterns differ from what's saved. */
-int patstore_changed(uint16_t patterns[STORE_PATTERNS][STORE_STEPS]);
+/* At boot: fill this from flash. Anything never saved reads as zero. */
+void patstore_load(store_t *store);
+
+/* Whether this differs from what's saved. */
+int patstore_changed(const store_t *store);
 
 /* Save any changes. Returns 0 on success. Flash operations stall the CPU, up to about 22ms with
  * interrupts off, so only call this when a hiccup won't be heard. */
-int patstore_save(uint16_t patterns[STORE_PATTERNS][STORE_STEPS]);
+int patstore_save(const store_t *store);
 
 #endif

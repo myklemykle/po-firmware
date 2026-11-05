@@ -2,6 +2,7 @@
  *
  *   number keys          play a sound and select it
  *   write                toggle write mode, where number keys toggle that step for the sound
+ *   write held + number  while playing, record that sound on the step under the cursor
  *   play                 start or stop
  *   pattern + number     pick a pattern, at the end of the bar if playing
  *   pattern + write      clear the pattern
@@ -11,8 +12,9 @@
  *   bpm + right knob     set the swing, shown as 0-95
  *   bpm + number         set the volume
  *
- * Stopping saves any pattern changes to flash, with the floppy disk lit on the LCD meanwhile. If
- * saving fails, the LCD shows 960 for a moment. Tempo comes from the 32kHz watch crystal. If it
+ * Stopping saves any changes to the patterns, tempo, swing or selected pattern to flash, with the
+ * floppy disk lit on the LCD meanwhile. If saving fails, the LCD shows 960 for a moment, or 961 if
+ * the supply is too low to write safely. Tempo comes from the 32kHz watch crystal. If it
  * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
  */
 #ifndef MODEL_PO24
@@ -34,6 +36,7 @@
 #define BPM_MAX 240
 
 #define FRAME_MS 33
+#define SAVE_MIN_MV 2100 /* flash needs 1.98V and draws up to 74mA, so leave some margin */
 #define SAVE_FADE_MS 150 /* longer than any tone still ringing at stop */
 #define SAVE_SHOW_MS 300 /* the write is far quicker than the LCD could show */
 #define MESSAGE_MS 1000
@@ -52,7 +55,9 @@ static const uint16_t dtmf_high[4] = { 1209, 1336, 1477, 1633 };
 static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
 
 /* Each step holds a bit per sound. */
-static uint16_t patterns[PATTERNS][STEPS];
+enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN };
+static store_t store;
+#define patterns store.patterns
 static uint8_t pattern, next_pattern, sound;
 
 static volatile int playing;
@@ -77,6 +82,8 @@ static voice_t voices[VOICES];
 static uint8_t bar_heights[8], eq_a, eq_b;
 static int message_ms, message_value;
 static int saving;
+static int write_held;
+static volatile int supply_mv;
 
 int16_t audio_render(void)
 {
@@ -215,6 +222,16 @@ static void adc_init(void)
   ADC0->CTRL = (47UL << _ADC_CTRL_TIMEBASE_SHIFT) | (3UL << _ADC_CTRL_PRESC_SHIFT); /* 12MHz */
 }
 
+static int supply_read_mv(void)
+{
+  ADC0->SINGLECTRL = ADC_SINGLECTRL_INPUTSEL_VDDDIV3 | ADC_SINGLECTRL_RES_12BIT
+                     | ADC_SINGLECTRL_REF_1V25 | ADC_SINGLECTRL_AT_32CYCLES;
+  ADC0->CMD = ADC_CMD_SINGLESTART;
+  while (!(ADC0->STATUS & ADC_STATUS_SINGLEDV)) {
+  }
+  return (int)(ADC0->SINGLEDATA * 3 * 1250 / 4095);
+}
+
 static int knob_read(uint32_t knob)
 {
   ADC0->SINGLECTRL = knob | ADC_SINGLECTRL_RES_12BIT
@@ -244,9 +261,14 @@ static void cycle_bpm_preset(void)
   set_bpm(presets[0]);
 }
 
-static void number_key(int key, uint32_t held)
+static void number_key(int key, uint32_t held, int *write_used)
 {
-  if (held & KEY_BPM) {
+  if (playing && (held & KEY_WRITE)) {
+    patterns[pattern][step] |= 1U << key;
+    sound = key;
+    trigger(key);
+    *write_used = 1;
+  } else if (held & KEY_BPM) {
     audio_set_volume(key);
     show_message(key + 1);
   } else if (held & KEY_PATTERN) {
@@ -327,7 +349,7 @@ static void draw_frame(void)
 
   lcd_cell(CELL_BK, 1);
   lcd_cell(CELL_PL, playing);
-  lcd_cell(CELL_RC, write_mode);
+  lcd_cell(CELL_RC, write_mode || write_held);
   lcd_cell(CELL_DK, saving);
   lcd_cell(CELL_HH, bpm < 100);
   lcd_cell(CELL_DC, bpm >= 100 && bpm < 130);
@@ -378,7 +400,15 @@ static void draw_frame(void)
 /* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
 static void save_changes(void)
 {
-  if (!patstore_changed(patterns)) {
+  store.settings[SETTING_BPM] = (uint16_t)bpm;
+  store.settings[SETTING_SWING] = (uint16_t)swing;
+  store.settings[SETTING_PATTERN] = next_pattern;
+  if (!patstore_changed(&store)) {
+    return;
+  }
+  supply_mv = supply_read_mv();
+  if (supply_mv < SAVE_MIN_MV) {
+    show_message(961);
     return;
   }
   saving = 1;
@@ -387,7 +417,7 @@ static void save_changes(void)
     led_level[i] = LED_OFF;
   }
   delay_us(SAVE_FADE_MS * 1000);
-  if (patstore_save(patterns)) {
+  if (patstore_save(&store)) {
     show_message(960);
   }
   delay_us((SAVE_SHOW_MS - SAVE_FADE_MS) * 1000);
@@ -398,7 +428,7 @@ int main(void)
 {
   uint32_t last_keys = 0;
   int frame_ms = 0, knob_ms = 0;
-  int bpm_used = 0;
+  int bpm_used = 0, write_used = 0;
   int left_start = 0, right_start = 0, left_live = 0, right_live = 0;
 
   board_init();
@@ -414,8 +444,18 @@ int main(void)
     high_steps[s] = audio_phase_step(dtmf_high[s % 4]);
     voices[s % VOICES].sound = -1;
   }
-  patstore_load(patterns);
+  patstore_load(&store);
+  if (store.settings[SETTING_BPM] >= BPM_MIN && store.settings[SETTING_BPM] <= BPM_MAX) {
+    bpm = store.settings[SETTING_BPM];
+  }
+  if (store.settings[SETTING_SWING] <= SWING_MAX) {
+    swing = store.settings[SETTING_SWING];
+  }
+  if (store.settings[SETTING_PATTERN] < PATTERNS) {
+    pattern = next_pattern = (uint8_t)store.settings[SETTING_PATTERN];
+  }
   adc_init();
+  supply_mv = supply_read_mv();
   set_bpm(bpm);
   rtc_init();
   led_scan_start();
@@ -429,7 +469,7 @@ int main(void)
 
     for (int i = 0; i < 16; i++) {
       if (pressed & (1UL << i)) {
-        number_key(i, keys);
+        number_key(i, keys, &write_used);
         bpm_used |= (keys & KEY_BPM) != 0;
       }
     }
@@ -442,14 +482,19 @@ int main(void)
       }
     }
     if (pressed & KEY_WRITE) {
+      write_used = 0;
       if (keys & KEY_PATTERN) {
         for (int i = 0; i < STEPS; i++) {
           patterns[pattern][i] = 0;
         }
-      } else {
-        write_mode = !write_mode;
+        write_used = 1;
       }
     }
+    /* Toggle on release, since holding it while playing records instead. */
+    if ((released & KEY_WRITE) && !write_used) {
+      write_mode = !write_mode;
+    }
+    write_held = (keys & KEY_WRITE) != 0;
     if (pressed & KEY_BPM) {
       bpm_used = 0;
       left_live = right_live = 0;
