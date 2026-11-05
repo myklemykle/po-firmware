@@ -1,8 +1,11 @@
 /* Button and audio test: the 16 numbered keys play DTMF tones through the codec.
  *
  * At boot it beeps once to prove the audio path. The LCD shows the last key pressed, and that
- * key's LED lights while it's held. If something fails it stops and shows a code:
+ * key's LED lights while it's held. Hold BPM and press a key to set the volume, 1-16, as on
+ * stock firmware. BPM alone shows the volume on the LCD and LEDs. If something fails it stops
+ * and shows a code:
  *   910      HFXO crystal didn't start (no sound without it)
+ *   950      codec write failed after setup
  *   901-9xx  codec write failed at step N of the setup list, or 900 reading its ID
  *
  * Codec setup follows the stock firmware's I2C traffic captured at
@@ -27,6 +30,9 @@ static const pin_t keys[16] = {
   {PC, 5}, {PB, 12}, {PB, 9}, {PC, 6},
 };
 
+static const pin_t key_bpm = { PE, 1 };
+static const pin_t line_out_sense = { PC, 15 }; /* also the SWO pin, which nothing here enables */
+
 static const pin_t codec_reset = { PC, 13 }; /* also enables its 2.5V LDO */
 static const pin_t i2c_sda = { PD, 6 }, i2c_scl = { PD, 7 };
 static const pin_t i2s_tx = { PD, 0 }, i2s_rx = { PD, 1 }, i2s_clk = { PD, 2 }, i2s_ws = { PD, 3 };
@@ -47,15 +53,23 @@ static const uint8_t codec_setup[][2] = {
   { 0x13, 0x00 }, /* ALCB soft ramp off */
   { 0x16, 0x0c }, /* ADCA volume */
   { 0x17, 0x0c }, /* ADCB volume */
-  { 0x20, 0xf0 }, /* master volume A, -6dB */
-  { 0x21, 0xf0 }, /* master volume B, -6dB */
   { 0x27, 0x04 }, /* limiter thresholds 0dB */
-  { 0x0f, 0x02 }, /* headphone and speaker unmuted, speaker mono */
-  { 0x1f, 0x8f }, /* treble 0dB, bass -10.5dB */
   { 0x1e, 0x06 }, /* beep off, tone control off */
-  { 0x04, 0x0a }, /* headphone and speaker on */
-  { 0x0f, 0x02 },
 };
+
+/* Stock master volume for steps 1-16, which curves differently for each output. */
+static const uint8_t speaker_volume[16] = {
+  0x38, 0xc4, 0xd8, 0xe8, 0xf0, 0xf4, 0xf8, 0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x16, 0x18
+};
+static const uint8_t line_out_volume[16] = {
+  0x38, 0x9c, 0xb0, 0xc4, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8, 0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x18
+};
+
+#define DEFAULT_VOLUME 8 /* step 9, counting from 0 */
+#define PLUG_DEBOUNCE_MS 50
+
+static int volume = DEFAULT_VOLUME;
+static int plugged;
 
 static void fail(int code)
 {
@@ -232,6 +246,44 @@ static void codec_init(void)
   }
 }
 
+static void codec_set(uint8_t reg, uint8_t value)
+{
+  if (codec_write(reg, value)) {
+    fail(950);
+  }
+}
+
+static void codec_set_volume(void)
+{
+  uint8_t value = plugged ? line_out_volume[volume] : speaker_volume[volume];
+  codec_set(0x20, value);
+  codec_set(0x21, value);
+}
+
+/* TE's output settings, from the captured stock traffic. The stock firmware leaves line out
+ * muted until playback starts; these tones can start any time, so unmute now. */
+static void codec_set_output(void)
+{
+  if (plugged) {
+    codec_set_volume();
+    codec_set(0x04, 0xaa); /* headphone and speaker on */
+    codec_set(0x0f, 0xf2); /* muted */
+    codec_set(0x04, 0xaf); /* headphone on, speaker off */
+    codec_set(0x28, 0x3f); /* limiter off */
+    codec_set(0x1f, 0x80); /* treble 0dB, bass +12dB */
+    codec_set(0x0f, 0x02); /* unmuted */
+  } else {
+    codec_set(0x04, 0xff); /* headphone and speaker off */
+    codec_set_volume();
+    codec_set(0x27, 0x04); /* limiter thresholds 0dB */
+    codec_set(0x0f, 0xf2); /* muted */
+    codec_set(0x1f, 0x8f); /* treble 0dB, bass -10.5dB */
+    codec_set(0x1e, 0x06); /* beep off, tone control off */
+    codec_set(0x04, 0xfa); /* headphone off, speaker on */
+    codec_set(0x0f, 0xc2); /* speaker unmuted */
+  }
+}
+
 static void keys_init(void)
 {
   pin_low(key_common);
@@ -240,6 +292,10 @@ static void keys_init(void)
     pin_high(keys[i]); /* with INPUTPULL, a high output register selects pull-up */
     pin_mode(keys[i], MODE_INPUT_PULL);
   }
+  pin_high(key_bpm);
+  pin_mode(key_bpm, MODE_INPUT_PULL);
+  pin_high(line_out_sense);
+  pin_mode(line_out_sense, MODE_INPUT_PULL);
 }
 
 /* Lowest numbered key held, or -1. */
@@ -281,7 +337,7 @@ void USART1_TX_IRQHandler(void)
   } else if (!gate && envelope > 0) {
     envelope--;
   }
-  int32_t mix = (sine_table[low_phase >> 24] + sine_table[high_phase >> 24]) / 4;
+  int32_t mix = (sine_table[low_phase >> 24] + sine_table[high_phase >> 24]) * 3 / 8;
   sample = (int16_t)(mix * envelope / 256);
   low_phase += low_step;
   high_phase += high_step;
@@ -307,9 +363,22 @@ static void beep(void)
   gate = 0;
 }
 
+/* Takes about 1ms, for the key scan's pace. A low-duty pulse keeps the LED current safe. */
+static void led_pulse_or_wait(int led)
+{
+  if (led >= 0) {
+    led_on(led);
+    delay_us(100);
+    led_off(led);
+    delay_us(900);
+  } else {
+    delay_us(1000);
+  }
+}
+
 int main(void)
 {
-  int held = -1;
+  int held = -1, bpm_was_held = 0, plug_ms = 0;
 
   board_init();
   lcd_init();
@@ -321,27 +390,48 @@ int main(void)
   audio_start();
   i2c_init();
   codec_init();
+  plugged = pin_read(line_out_sense);
+  codec_set_output();
   beep();
 
   for (;;) {
     int key = keys_read();
-    if (key != held) {
-      held = key;
-      if (held >= 0) {
-        play(dtmf_low[held / 4], dtmf_high[held % 4]);
-        lcd_show(held + 1);
-      } else {
-        gate = 0;
+    int bpm_held = !pin_read(key_bpm);
+
+    if (bpm_held) {
+      if (key >= 0 && key != volume) {
+        volume = key;
+        codec_set_volume();
       }
-    }
-    /* About 1ms per scan, with a 10% LED pulse. */
-    if (held >= 0) {
-      led_on(held);
-      delay_us(100);
-      led_off(held);
-      delay_us(900);
+      if (!bpm_was_held || key >= 0) {
+        lcd_show(volume + 1);
+      }
+      gate = 0;
+      held = -2; /* no tone until keys are released after BPM */
+      led_pulse_or_wait(volume);
     } else {
-      delay_us(1000);
+      if (key != held && !(held == -2 && key >= 0)) {
+        held = key;
+        if (held >= 0) {
+          play(dtmf_low[held / 4], dtmf_high[held % 4]);
+          lcd_show(held + 1);
+        } else {
+          gate = 0;
+        }
+      }
+      led_pulse_or_wait(held);
+    }
+    bpm_was_held = bpm_held;
+
+    /* Plug sense, debounced. */
+    if (pin_read(line_out_sense) != plugged) {
+      if (++plug_ms >= PLUG_DEBOUNCE_MS) {
+        plugged = !plugged;
+        plug_ms = 0;
+        codec_set_output();
+      }
+    } else {
+      plug_ms = 0;
     }
   }
 }

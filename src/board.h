@@ -1,8 +1,9 @@
 /* Shared Pocket Operator hardware: pins, LEDs and LCD digits.
  *
  * Pin map from https://hackingthepo.weebly.com/ (a PO-1x), so far confirmed on a PO-24 for
- * the LEDs and LCD. Leave PF0 (SWCLK, also the Play LED), PF1 (SWDIO) and PC15 (SWO) alone:
- * taking them over would cut off the debugger we flash through.
+ * the LEDs, LCD and keys. Leave PF0 (SWCLK, also the Play LED) and PF1 (SWDIO, also line-in
+ * sense) alone: taking them over would cut off the debugger we flash through. PC15 (SWO, also
+ * line-out sense) is safe as an input.
  */
 #ifndef BOARD_H
 #define BOARD_H
