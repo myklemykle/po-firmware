@@ -8,8 +8,8 @@
  *   pattern + write      clear the pattern
  *   sound + number       select a sound
  *   bpm                  cycle tempo presets
- *   bpm + left knob      set the tempo
- *   bpm + right knob     set the swing, shown as 0-95
+ *   bpm + right knob     set the tempo
+ *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
  *
  * Stopping saves any changes to the patterns, tempo, swing or selected pattern to flash, with the
@@ -531,15 +531,17 @@ int main(void)
       /* A knob takes over once it's really turned, so holding BPM doesn't jump the setting. */
       left_live |= left > left_start + KNOB_MOVED || left < left_start - KNOB_MOVED;
       right_live |= right > right_start + KNOB_MOVED || right < right_start - KNOB_MOVED;
-      if (left_live) {
-        bpm_used = 1;
-        set_bpm(BPM_MIN + left * (BPM_MAX - BPM_MIN) / 4095);
-        show_message(bpm);
-      }
       if (right_live) {
         bpm_used = 1;
-        /* Squared, so the musical low range gets most of the twist: half turn is about 24. */
-        swing = (int)((uint32_t)right * (uint32_t)right / 4095U * SWING_MAX / 4095U);
+        set_bpm(BPM_MIN + right * (BPM_MAX - BPM_MIN) / 4095);
+        show_message(bpm);
+      }
+      if (left_live) {
+        bpm_used = 1;
+        /* Cubed, so the musical low range gets most of the twist: half turn is about 12, three
+         * quarters about 40. The top values all sound like flams. */
+        uint32_t k = (uint32_t)left;
+        swing = (int)((k * k / 4095U) * k / 4095U * SWING_MAX / 4095U);
         show_message(swing);
       }
     }
