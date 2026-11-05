@@ -1,6 +1,7 @@
-/* Minimal vector table and reset handler. Nothing here uses interrupts. */
+/* Minimal vector table and reset handler. */
 #include <stddef.h>
 #include <stdint.h>
+#include "em_device.h"
 
 extern uint32_t __stack_top, __data_load, __data_start, __data_end, __bss_start, __bss_end;
 int main(void);
@@ -36,8 +37,11 @@ static void fault_handler(void)
   }
 }
 
+/* Programs that use an interrupt define its handler. */
+void USART1_TX_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
+
 __attribute__((section(".vectors"), used))
-static void (*const vectors[16])(void) = {
+static void (*const vectors[16 + EXT_IRQ_COUNT])(void) = {
   (void (*)(void))&__stack_top,
   reset_handler,
   fault_handler, /* NMI */
@@ -51,4 +55,5 @@ static void (*const vectors[16])(void) = {
   0,
   fault_handler, /* PendSV */
   fault_handler, /* SysTick */
+  [16 + USART1_TX_IRQn] = USART1_TX_IRQHandler,
 };

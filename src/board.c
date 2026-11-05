@@ -1,20 +1,7 @@
-/* First test firmware for a Pocket Operator (EFM32LG890F128):
- * chase the 16 sequencer LEDs and count 000-999 on the LCD.
- *
- * Pin map from https://hackingthepo.weebly.com/ (a PO-1x; unverified on the PO-24).
- *
- * Leave PF0 (SWCLK, also the Play LED), PF1 (SWDIO) and PC15 (SWO) alone:
- * taking them over would cut off the debugger we flash through.
- * The codec stays off, since its LDO enable (PC13) is never driven.
- */
-#include "em_device.h"
+#include "board.h"
 #include "lcdmap.h"
 
-#define HFRCO_MHZ 14 /* reset default clock */
-#define LED_ON_US 100 /* the stock firmware pulses 16us per 1ms; 100 is for 2.3V USB power */
-
-typedef struct { uint8_t port, pin; } pin_t;
-enum { PA, PB, PC, PD, PE, PF };
+uint32_t cpu_mhz = 14;
 
 /* row high + column low lights an LED; 47R on each column */
 static const pin_t led_rows[4] = { {PC, 0}, {PA, 5}, {PB, 3}, {PB, 15} };
@@ -29,51 +16,51 @@ static const uint8_t digit_font[10] = {
   0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f
 };
 
-static void delay_us(uint32_t us)
+void pin_mode(pin_t p, uint32_t mode)
+{
+  uint32_t shift = (p.pin & 7) * 4;
+  volatile uint32_t *reg = (p.pin < 8) ? &GPIO->P[p.port].MODEL : &GPIO->P[p.port].MODEH;
+  *reg = (*reg & ~(0xfUL << shift)) | (mode << shift);
+}
+
+void delay_us(uint32_t us)
 {
   uint32_t start = SysTick->VAL;
-  uint32_t ticks = us * HFRCO_MHZ;
+  uint32_t ticks = us * cpu_mhz;
   while (((start - SysTick->VAL) & SysTick_LOAD_RELOAD_Msk) < ticks) {
   }
 }
 
-static void pin_high(pin_t p) { GPIO->P[p.port].DOUTSET = 1UL << p.pin; }
-static void pin_low(pin_t p) { GPIO->P[p.port].DOUTCLR = 1UL << p.pin; }
-
-static void pin_output(pin_t p)
+void led_on(int led)
 {
-  uint32_t shift = (p.pin & 7) * 4;
-  volatile uint32_t *mode = (p.pin < 8) ? &GPIO->P[p.port].MODEL : &GPIO->P[p.port].MODEH;
-  *mode = (*mode & ~(0xfUL << shift)) | (GPIO_P_MODEL_MODE0_PUSHPULL << shift);
+  pin_high(led_rows[led / 4]);
+  pin_low(led_cols[led % 4]);
 }
 
-static void leds_init(void)
+void led_off(int led)
 {
+  pin_high(led_cols[led % 4]);
+  pin_low(led_rows[led / 4]);
+}
+
+void board_init(void)
+{
+  SysTick->LOAD = SysTick_LOAD_RELOAD_Msk;
+  SysTick->VAL = 0;
+  SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+
+  CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_GPIO;
   for (int i = 0; i < 4; i++) {
     pin_low(led_rows[i]);
     pin_high(led_cols[i]);
-    pin_output(led_rows[i]);
-    pin_output(led_cols[i]);
-  }
-}
-
-/* Light one LED (0-15) at a low duty cycle for about ms milliseconds. */
-static void led_show(int led, uint32_t ms)
-{
-  pin_t row = led_rows[led / 4], col = led_cols[led % 4];
-  while (ms--) {
-    pin_high(row);
-    pin_low(col);
-    delay_us(LED_ON_US);
-    pin_high(col);
-    pin_low(row);
-    delay_us(1000 - LED_ON_US);
+    pin_mode(led_rows[i], MODE_PUSHPULL);
+    pin_mode(led_cols[i], MODE_PUSHPULL);
   }
 }
 
 /* 32Hz frame, 1/3 bias, quadruplex, boosted to about 3.26V: the page's measured stock setup,
  * except for running from the LFRCO instead of the 32kHz crystal. */
-static void lcd_init(void)
+void lcd_init(void)
 {
   CMU->OSCENCMD = CMU_OSCENCMD_LFRCOEN;
   while (!(CMU->STATUS & CMU_STATUS_LFRCORDY)) {
@@ -108,7 +95,7 @@ static void lcd_init(void)
   LCD->CTRL |= LCD_CTRL_EN;
 }
 
-static void lcd_show(int value)
+void lcd_show(int value)
 {
   int digits[3] = { value / 100 % 10, value / 10 % 10, value % 10 };
   uint32_t seg[4] = { 0, 0, 0, 0 };
@@ -127,20 +114,4 @@ static void lcd_show(int value)
     *lcd_data[com] = seg[com];
   }
   LCD->FREEZE = LCD_FREEZE_REGFREEZE_UPDATE;
-}
-
-int main(void)
-{
-  SysTick->LOAD = SysTick_LOAD_RELOAD_Msk;
-  SysTick->VAL = 0;
-  SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
-
-  CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_GPIO;
-  leds_init();
-  lcd_init();
-
-  for (int count = 0;; count = (count + 1) % 1000) {
-    lcd_show(count);
-    led_show(count % 16, 250);
-  }
 }

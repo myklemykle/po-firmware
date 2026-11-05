@@ -1,6 +1,8 @@
-# Test firmware for Pocket Operators. MODEL picks a digit map: PO24, PO16, PO14 or PO12.
-MODEL ?= PO16
-BUILD := build/$(MODEL)
+# Firmware for Pocket Operators. APP picks the program in src/: potest or dtmf.
+# MODEL picks a digit map: PO24, PO16, PO14 or PO12.
+APP ?= potest
+MODEL ?= PO24
+BUILD := build/$(MODEL)/$(APP)
 
 CC := arm-none-eabi-gcc
 OBJCOPY := arm-none-eabi-objcopy
@@ -10,16 +12,18 @@ OPENOCD := ../openocd/src/openocd -s ../openocd/tcl -f interface/cmsis-dap.cfg -
 CFLAGS := -mcpu=cortex-m3 -mthumb -Os -g -Wall -Wextra -std=c11 -ffreestanding \
 	-ffunction-sections -fdata-sections -DEFM32LG890F128 -DMODEL_$(MODEL) \
 	-Isrc -Ivendor/silabs -Ivendor/cmsis
-LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/potest.map -T efm32lg890f128.ld
+LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -T efm32lg890f128.ld
 
-all: $(BUILD)/potest.bin
+all: $(BUILD)/$(APP).bin
 
-$(BUILD)/potest.elf: src/main.c src/startup.c src/lcdmap.h efm32lg890f128.ld Makefile
+SOURCES := src/$(APP).c src/board.c src/startup.c
+
+$(BUILD)/$(APP).elf: $(SOURCES) src/board.h src/lcdmap.h src/sine_table.h efm32lg890f128.ld Makefile
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(LDFLAGS) src/main.c src/startup.c -o $@
+	$(CC) $(CFLAGS) $(LDFLAGS) $(SOURCES) -lgcc -o $@
 	$(SIZE) $@
 
-$(BUILD)/potest.bin: $(BUILD)/potest.elf
+$(BUILD)/$(APP).bin: $(BUILD)/$(APP).elf
 	$(OBJCOPY) -O binary $< $@
 
 # Read-only: is a PO there, and is it locked?
@@ -32,8 +36,8 @@ unlock:
 	$(OPENOCD) -f openocd/unlock.cfg
 
 # Needs an unlocked chip.
-flash: $(BUILD)/potest.elf
-	$(OPENOCD) -c "set elf $(BUILD)/potest.elf" -f openocd/flash.cfg
+flash: $(BUILD)/$(APP).elf
+	$(OPENOCD) -c "set elf $(BUILD)/$(APP).elf" -f openocd/flash.cfg
 
 clean:
 	rm -rf build
