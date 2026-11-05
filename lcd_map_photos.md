@@ -15,3 +15,4 @@ Patterns from tools/lcd_pattern.py, photos in ~/Downloads.
 | segbit3 | IMG_5104.JPG | Dot columns 1, 3, 4, 6, 7, bumps 1-4, dotted columns, second digit left side, third digit fully lit, AM, PM, battery, disk, EQ rows on both sides. |
 | segbit4 | IMG_5105.JPG | Metronome arms, record, play, HIP-HOP, DISCO, TECHNO, mic arm, dot columns 5, 6, speaker, headphones, battery, disk, tape deck, mic, EQ rows, AM, PM, second digit left side, third digit fully lit. Fewer segments than the earlier patterns. |
 | segbit5 | IMG_5106.JPG | SEG32-39: metronome, headphones, frame, big bars, small square, disk, ALT, diamond, serial port, EQ, AB. No digit or dot segments. |
+| cells (12 small ones) | IMG_5108.JPG | BC, BR, D1-D3, LB, R1, R2, S1, T1, W1, W2 together: expected shapes, nothing stray. BC is only the bottom curves. |

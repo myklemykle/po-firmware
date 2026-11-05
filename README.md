@@ -12,4 +12,6 @@ dummy plugs in both audio jacks.
     make unlock CONFIRM=erase   # destroys the stock firmware for good
     make flash MODEL=PO24
 
+The PO-24's LCD segments are named and mapped in [docs/po24_lcd_map.md](docs/po24_lcd_map.md).
+
 `vendor/` holds Silicon Labs device headers (Gecko SDK v4.4.0) and Arm CMSIS headers.

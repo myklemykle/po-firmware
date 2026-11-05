@@ -8,6 +8,7 @@ A segment is identified by which patterns light it: its COM by com0-com3, its SE
 by segbit0-segbit5 (each lights the SEG lines with that bit of their number set).
 
   lcd_pattern.py all | off | com0..com3 | segbit0..segbit5 | seg:N | com:C,seg:N
+  lcd_pattern.py cells:C.S,C.S,...   (any list of COM.SEG cells)
 """
 import os
 import re
@@ -51,6 +52,8 @@ def cells(pattern):
         return {x for x in everything if x[1] == int(m[1])}
     if m := re.fullmatch(r"com:([0-3]),seg:(\d+)", pattern):
         return {(int(m[1]), int(m[2]))}
+    if pattern.startswith("cells:"):
+        return {tuple(int(n) for n in c.split(".")) for c in pattern[6:].split(",")}
     sys.exit(__doc__)
 
 
