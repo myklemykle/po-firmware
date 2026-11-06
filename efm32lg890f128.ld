@@ -1,9 +1,6 @@
-MEMORY
-{
-  /* 128K on the smallest part, less 52K at the top for saved patterns and knob animation */
-  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 76K
-  RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 32K
-}
+/* The Makefile writes memory.ld for the model's flash size, less 52K at the top for saved
+ * patterns and knob animation. */
+INCLUDE memory.ld
 
 __stack_top = ORIGIN(RAM) + LENGTH(RAM);
 

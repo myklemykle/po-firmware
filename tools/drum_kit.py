@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Generate src/drum_kit.h: 16 synthesized placeholder drums for groove's sample player.
+
+8-bit signed PCM at half the audio rate (23437.5 Hz), each normalized and faded out at the end.
+Stands in until there are real samples to load. Deterministic, so the header only changes when
+this does.
+"""
+import math
+import random
+import sys
+
+RATE = 46875 / 2
+rng = random.Random(24)
+
+
+def n(seconds):
+    return int(seconds * RATE)
+
+
+def env(i, decay):
+    return math.exp(-i / (decay * RATE))
+
+
+def sweep(f0, f1, glide, length, decay):
+    out, phase = [], 0.0
+    for i in range(n(length)):
+        f = f1 + (f0 - f1) * math.exp(-i / (glide * RATE))
+        phase += 2 * math.pi * f / RATE
+        out.append(math.sin(phase) * env(i, decay))
+    return out
+
+
+def noise(length):
+    return [rng.uniform(-1, 1) for _ in range(n(length))]
+
+
+def highpass(x, cutoff):
+    a = 1 / (1 + 2 * math.pi * cutoff / RATE)
+    out, y, prev = [], 0.0, 0.0
+    for v in x:
+        y = a * (y + v - prev)
+        prev = v
+        out.append(y)
+    return out
+
+
+def bandpass(x, centre, q):
+    """State variable filter, band output."""
+    f = 2 * math.sin(math.pi * centre / RATE)
+    low = band = 0.0
+    out = []
+    for v in x:
+        low += f * band
+        high = v - low - band / q
+        band += f * high
+        out.append(band)
+    return out
+
+
+def shape(x, decay, attack=0.0):
+    out = []
+    for i, v in enumerate(x):
+        a = min(1.0, i / (attack * RATE)) if attack else 1.0
+        out.append(v * a * env(i, decay))
+    return out
+
+
+def mix(*parts):
+    length = max(len(p) for p in parts)
+    return [sum(p[i] * w for p, w in zip(parts, [1] * len(parts)) if i < len(p)) for i in range(length)]
+
+
+def metal(length, base):
+    """Six detuned squares, the 808 way to a cymbal."""
+    ratios = [1.0, 1.4471, 1.6170, 1.9265, 2.5028, 2.6637]
+    phases = [0.0] * 6
+    out = []
+    for _ in range(n(length)):
+        s = 0.0
+        for k, r in enumerate(ratios):
+            phases[k] = (phases[k] + base * r / RATE) % 1.0
+            s += 1.0 if phases[k] < 0.5 else -1.0
+        out.append(s / 6)
+    return out
+
+
+def scaled(x, w):
+    return [v * w for v in x]
+
+
+def kick():
+    body = sweep(160, 45, 0.04, 0.30, 0.12)
+    click = shape(highpass(noise(0.01), 2000), 0.002)
+    return mix(body, scaled(click, 0.5))
+
+
+def kick2():
+    return [math.tanh(2.5 * v) for v in sweep(220, 55, 0.025, 0.22, 0.07)]
+
+
+def snare():
+    tone = mix(sweep(190, 180, 0.05, 0.12, 0.05), scaled(sweep(330, 320, 0.05, 0.12, 0.04), 0.6))
+    rattle = shape(highpass(noise(0.20), 1500), 0.06)
+    return mix(scaled(tone, 0.7), rattle)
+
+
+def snare2():
+    tone = sweep(260, 240, 0.05, 0.08, 0.03)
+    rattle = shape(highpass(noise(0.14), 3000), 0.035)
+    return mix(scaled(tone, 0.5), rattle)
+
+
+def clap():
+    burst = bandpass(noise(0.25), 1200, 2.0)
+    out = []
+    for i, v in enumerate(burst):
+        t = i / RATE
+        if t < 0.03:
+            a = math.exp(-((t % 0.01) / 0.003))
+        else:
+            a = math.exp(-(t - 0.03) / 0.06)
+        out.append(v * a)
+    return out
+
+
+def rim():
+    return mix(sweep(1700, 1700, 1, 0.05, 0.008), scaled(sweep(820, 820, 1, 0.05, 0.012), 0.6))
+
+
+def hat(length, decay):
+    return shape(highpass(mix(scaled(metal(length, 420), 0.7), scaled(noise(length), 0.5)), 6000), decay)
+
+
+def tom(f):
+    body = sweep(f * 1.35, f, 0.05, 0.22, 0.09)
+    skin = shape(bandpass(noise(0.05), f * 4, 1.5), 0.01)
+    return mix(body, scaled(skin, 0.4))
+
+
+def cowbell():
+    squares = mix(*(scaled(sweep_square(f, 0.20), 0.5) for f in (540, 800)))
+    return shape(bandpass(squares, 800, 3.0), 0.07)
+
+
+def sweep_square(f, length):
+    return [1.0 if (i * f / RATE) % 1.0 < 0.5 else -1.0 for i in range(n(length))]
+
+
+def clave():
+    return sweep(2500, 2500, 1, 0.05, 0.012)
+
+
+def shaker():
+    return shape(highpass(noise(0.10), 5000), 0.03, attack=0.02)
+
+
+def crash():
+    return shape(highpass(mix(scaled(metal(0.45, 300), 0.6), noise(0.45)), 4000), 0.18)
+
+
+def zap():
+    return sweep(2400, 90, 0.03, 0.14, 0.06)
+
+
+# Laid out like the DTMF keypad's rows: kicks and snares, hands and rims, hats, toms and bits.
+SOUNDS = [
+    ("kick", kick), ("kick 2", kick2), ("snare", snare), ("snare 2", snare2),
+    ("clap", clap), ("rim", rim), ("closed hat", lambda: hat(0.06, 0.015)), ("open hat", lambda: hat(0.30, 0.10)),
+    ("low tom", lambda: tom(95)), ("mid tom", lambda: tom(135)), ("high tom", lambda: tom(185)), ("cowbell", cowbell),
+    ("clave", clave), ("shaker", shaker), ("crash", crash), ("zap", zap),
+]
+
+
+def finish(x):
+    peak = max(abs(v) for v in x) or 1.0
+    fade = n(0.003)
+    out = []
+    for i, v in enumerate(x):
+        a = min(1.0, (len(x) - i) / fade)
+        out.append(max(-127, min(127, round(v / peak * a * 127))))
+    return out
+
+
+def main():
+    data, starts = [], []
+    for _, make in SOUNDS:
+        starts.append(len(data))
+        data.extend(finish(make()))
+    starts.append(len(data))
+
+    lines = ["/* Generated by tools/drum_kit.py: placeholder drums, 8-bit at SAMPLE_RATE / 2. */",
+             "#define KIT_SOUNDS %d" % len(SOUNDS),
+             "static const uint32_t kit_start[KIT_SOUNDS + 1] = {"]
+    lines.append("  " + ", ".join(str(s) for s in starts) + ",")
+    lines.append("};")
+    lines.append("/* " + ", ".join(name for name, _ in SOUNDS) + " */")
+    lines.append("static const int8_t kit_data[%d] = {" % len(data))
+    for i in range(0, len(data), 20):
+        lines.append("  " + ", ".join(str(v) for v in data[i:i + 20]) + ",")
+    lines.append("};")
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+main()

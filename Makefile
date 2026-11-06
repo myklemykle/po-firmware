@@ -4,6 +4,11 @@ APP ?= potest
 MODEL ?= PO24
 BUILD := build/$(MODEL)/$(APP)
 
+# Flash size, from DEVINFO on the units we've had. Firmware stops 52K short of the top, where
+# saved patterns and knob animation live; patstore finds the top from DEVINFO at run time.
+FLASH_KB_PO24 := 256
+FLASH_KB := $(or $(FLASH_KB_$(MODEL)),128)
+
 CC := arm-none-eabi-gcc
 OBJCOPY := arm-none-eabi-objcopy
 SIZE := arm-none-eabi-size
@@ -12,7 +17,7 @@ OPENOCD := ../openocd/src/openocd -s ../openocd/tcl -f interface/cmsis-dap.cfg -
 CFLAGS := -mcpu=cortex-m3 -mthumb -Os -g -Wall -Wextra -std=c11 -ffreestanding \
 	-ffunction-sections -fdata-sections -DEFM32LG890F128 -DMODEL_$(MODEL) \
 	-Isrc -Ivendor/silabs -Ivendor/cmsis
-LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -T efm32lg890f128.ld
+LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -L$(BUILD) -T efm32lg890f128.ld
 
 all: $(BUILD)/$(APP).bin
 
@@ -24,8 +29,11 @@ ifeq ($(APP),groove)
 SOURCES += src/patstore.c src/automation.c
 endif
 
-$(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld Makefile
+$(BUILD)/memory.ld: Makefile
 	mkdir -p $(BUILD)
+	echo 'MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = $(shell echo $$(($(FLASH_KB) - 52)))K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 32K }' > $@
+
+$(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld $(BUILD)/memory.ld Makefile
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SOURCES) -lgcc -o $@
 	$(SIZE) $@
 
