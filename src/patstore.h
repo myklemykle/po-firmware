@@ -4,17 +4,19 @@
 
 #include "board.h"
 
+#define STORE_LAYERS 2 /* the program decides what these mean, such as one per instrument */
 #define STORE_PATTERNS 16
 #define STORE_STEPS 16
-#define STORE_SETTINGS 68 /* the program decides what these mean; up to 256 */
+#define STORE_SETTINGS 100 /* the program decides what these mean; up to 256 */
 
 typedef struct {
-  uint16_t patterns[STORE_PATTERNS][STORE_STEPS];
+  uint16_t patterns[STORE_LAYERS][STORE_PATTERNS][STORE_STEPS];
   uint16_t settings[STORE_SETTINGS];
 } store_t;
 
-/* At boot: fill this from flash. Anything never saved reads as zero. */
-void patstore_load(store_t *store);
+/* At boot: fill this from flash. Anything never saved reads as zero. Returns 1 if it came from a
+ * log from before layers, which only had layer 0. */
+int patstore_load(store_t *store);
 
 /* Whether this differs from what's saved. */
 int patstore_changed(const store_t *store);

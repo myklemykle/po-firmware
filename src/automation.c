@@ -16,7 +16,7 @@ typedef struct {
 } image_t;
 
 static image_t image;
-static uint8_t lane_of[16][16][AUTO_PARAMS];
+static uint8_t lane_of[16][16][AUTO_KINDS];
 static int dirty;
 static int active_bank = -1;
 static uint32_t active_sequence;
@@ -37,14 +37,14 @@ static void rebuild_index(void)
 {
   for (int p = 0; p < 16; p++) {
     for (int s = 0; s < 16; s++) {
-      for (int a = 0; a < AUTO_PARAMS; a++) {
+      for (int a = 0; a < AUTO_KINDS; a++) {
         lane_of[p][s][a] = NO_LANE;
       }
     }
   }
   for (int i = 0; i < MAX_LANES; i++) {
     uint16_t key = image.keys[i];
-    if (key != LANE_FREE && (key & 0xf) < AUTO_PARAMS) {
+    if (key != LANE_FREE && (key & 0xf) < AUTO_KINDS) {
       lane_of[key >> 8 & 0xf][key >> 4 & 0xf][key & 0xf] = (uint8_t)i;
     }
   }
@@ -137,11 +137,25 @@ int automation_write(int pattern, int sound, int param, int point, int value)
   return 0;
 }
 
-void automation_clear_pattern(int pattern)
+void automation_move_to_instrument(int instrument)
+{
+  __disable_irq();
+  for (int i = 0; i < MAX_LANES; i++) {
+    uint16_t key = image.keys[i];
+    if (key != LANE_FREE && (key & 0xf) < AUTO_PARAMS) {
+      image.keys[i] = (uint16_t)(key + AUTO_PARAMS * instrument);
+      dirty = 1;
+    }
+  }
+  rebuild_index();
+  __enable_irq();
+}
+
+void automation_clear_pattern(int pattern, int instrument)
 {
   __disable_irq();
   for (int s = 0; s < 16; s++) {
-    for (int a = 0; a < AUTO_PARAMS; a++) {
+    for (int a = AUTO_PARAMS * instrument; a < AUTO_PARAMS * (instrument + 1); a++) {
       int lane = lane_of[pattern][s][a];
       if (lane != NO_LANE) {
         image.keys[lane] = LANE_FREE;

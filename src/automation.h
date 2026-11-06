@@ -10,19 +10,25 @@
 
 #define AUTO_POINTS_PER_STEP 4
 #define AUTO_POINTS (16 * AUTO_POINTS_PER_STEP)
-#define AUTO_PARAMS 2
+#define AUTO_PARAMS 2 /* per instrument */
+#define AUTO_INSTRUMENTS 2
+#define AUTO_KINDS (AUTO_PARAMS * AUTO_INSTRUMENTS) /* what a lane holds: param + AUTO_PARAMS * instrument */
 
 void automation_load(void);
 int automation_changed(void);
 int automation_save(void); /* 0 on success; stalls the CPU a few hundred ms, so only when silent */
 
 /* Value at a position, -127 to 127: 0 if nothing's recorded. Blends between points. Safe in
- * interrupts. fraction is 0-255 of the way to the next point. */
-int automation_value(int pattern, int sound, int param, int point, int fraction);
+ * interrupts. fraction is 0-255 of the way to the next point. kind is a lane kind, above. */
+int automation_value(int pattern, int sound, int kind, int point, int fraction);
 
 /* Record a point. Returns 0, or -1 if every lane is taken. */
-int automation_write(int pattern, int sound, int param, int point, int value);
+int automation_write(int pattern, int sound, int kind, int point, int value);
 
-void automation_clear_pattern(int pattern);
+/* Free a pattern's lanes for one instrument. */
+void automation_clear_pattern(int pattern, int instrument);
+
+/* Move every lane recorded for instrument 0 to another, for saves from before instruments. */
+void automation_move_to_instrument(int instrument);
 
 #endif
