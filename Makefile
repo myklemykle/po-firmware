@@ -21,7 +21,7 @@ ifneq ($(APP),potest)
 SOURCES += src/audio.c
 endif
 ifeq ($(APP),groove)
-SOURCES += src/patstore.c
+SOURCES += src/patstore.c src/automation.c
 endif
 
 $(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld Makefile

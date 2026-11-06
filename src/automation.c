@@ -1,0 +1,154 @@
+/* Lanes live in RAM and save as a whole image to flash, into whichever of two banks is older.
+ * The image's magic is written last, so losing power part way leaves the other bank in charge.
+ * That's simpler than logging here, since one good sweep touches dozens of points anyway. */
+#include "automation.h"
+#include "patstore.h"
+
+#define MAX_LANES 255
+#define LANE_FREE 0xFFFF
+#define NO_LANE 0xFF
+#define MAGIC 0x504F4132UL /* "POA2": param 0 became note length, so older images are dropped */
+#define HEADER_WORDS 2
+
+typedef struct {
+  uint16_t keys[MAX_LANES + 1]; /* pattern, sound and param of each lane; one spare for alignment */
+  int8_t points[MAX_LANES][AUTO_POINTS];
+} image_t;
+
+static image_t image;
+static uint8_t lane_of[16][16][AUTO_PARAMS];
+static int dirty;
+static int active_bank = -1;
+static uint32_t active_sequence;
+
+#define IMAGE_WORDS (sizeof(image_t) / 4)
+
+static uint32_t *bank_address(int bank)
+{
+  return (uint32_t *)((uintptr_t)patstore_area_start() - (uintptr_t)(2 - bank) * AUTOMATION_BANK_BYTES);
+}
+
+static uint16_t lane_key(int pattern, int sound, int param)
+{
+  return (uint16_t)((pattern << 8) | (sound << 4) | param);
+}
+
+static void rebuild_index(void)
+{
+  for (int p = 0; p < 16; p++) {
+    for (int s = 0; s < 16; s++) {
+      for (int a = 0; a < AUTO_PARAMS; a++) {
+        lane_of[p][s][a] = NO_LANE;
+      }
+    }
+  }
+  for (int i = 0; i < MAX_LANES; i++) {
+    uint16_t key = image.keys[i];
+    if (key != LANE_FREE && (key & 0xf) < AUTO_PARAMS) {
+      lane_of[key >> 8 & 0xf][key >> 4 & 0xf][key & 0xf] = (uint8_t)i;
+    }
+  }
+}
+
+void automation_load(void)
+{
+  active_bank = -1;
+  for (int bank = 0; bank < 2; bank++) {
+    uint32_t *p = bank_address(bank);
+    if (p[0] == MAGIC && (active_bank < 0 || p[1] - active_sequence < 0x80000000UL)) {
+      active_bank = bank;
+      active_sequence = p[1];
+    }
+  }
+  if (active_bank >= 0) {
+    uint32_t *from = bank_address(active_bank) + HEADER_WORDS;
+    uint32_t *to = (uint32_t *)&image;
+    for (uint32_t i = 0; i < IMAGE_WORDS; i++) {
+      to[i] = from[i];
+    }
+  } else {
+    for (int i = 0; i <= MAX_LANES; i++) {
+      image.keys[i] = LANE_FREE;
+    }
+  }
+  rebuild_index();
+  dirty = 0;
+}
+
+int automation_changed(void)
+{
+  return dirty;
+}
+
+int automation_save(void)
+{
+  int bank = active_bank < 0 ? 0 : !active_bank;
+  uint32_t *to = bank_address(bank);
+  uint32_t *from = (uint32_t *)&image;
+  uint32_t sequence = active_sequence + 1;
+
+  if (patstore_erase_area(to, AUTOMATION_BANK_BYTES)) {
+    return -1;
+  }
+  for (uint32_t i = 0; i < IMAGE_WORDS; i++) {
+    if (from[i] != 0xFFFFFFFFUL && patstore_write_word(to + HEADER_WORDS + i, from[i])) {
+      return -1;
+    }
+  }
+  if (patstore_write_word(to + 1, sequence) || patstore_write_word(to, MAGIC)) {
+    return -1;
+  }
+  active_bank = bank;
+  active_sequence = sequence;
+  dirty = 0;
+  return 0;
+}
+
+int automation_value(int pattern, int sound, int param, int point, int fraction)
+{
+  int lane = lane_of[pattern][sound][param];
+
+  if (lane == NO_LANE) {
+    return 0;
+  }
+  int a = image.points[lane][point % AUTO_POINTS];
+  int b = image.points[lane][(point + 1) % AUTO_POINTS];
+  return a + ((b - a) * fraction) / 256;
+}
+
+int automation_write(int pattern, int sound, int param, int point, int value)
+{
+  int lane = lane_of[pattern][sound][param];
+
+  if (lane == NO_LANE) {
+    for (lane = 0; lane < MAX_LANES && image.keys[lane] != LANE_FREE; lane++) {
+    }
+    if (lane == MAX_LANES) {
+      return -1;
+    }
+    for (int i = 0; i < AUTO_POINTS; i++) {
+      image.points[lane][i] = 0;
+    }
+    image.keys[lane] = lane_key(pattern, sound, param);
+    lane_of[pattern][sound][param] = (uint8_t)lane;
+  }
+  image.points[lane][point % AUTO_POINTS] = (int8_t)value;
+  dirty = 1;
+  return 0;
+}
+
+void automation_clear_pattern(int pattern)
+{
+  __disable_irq();
+  for (int s = 0; s < 16; s++) {
+    for (int a = 0; a < AUTO_PARAMS; a++) {
+      int lane = lane_of[pattern][s][a];
+      if (lane != NO_LANE) {
+        image.keys[lane] = LANE_FREE;
+        lane_of[pattern][s][a] = NO_LANE;
+        dirty = 1;
+      }
+    }
+  }
+  __enable_irq();
+}

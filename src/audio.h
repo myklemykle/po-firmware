@@ -16,4 +16,10 @@ uint32_t audio_phase_step(uint32_t hz); /* for a 32-bit phase accumulator */
 /* The program supplies this. It's called from the highest priority interrupt, per sample. */
 int16_t audio_render(void);
 
+/* Interrupt priorities: I2S output, the LED scan's timed pulses, then audio_render in batches,
+ * then anything an app adds, such as a step clock. Anything audio_render shares with lower
+ * levels or the main loop needs masking there. */
+#define AUDIO_RENDER_PRIORITY 2
+#define APP_IRQ_PRIORITY 3
+
 #endif

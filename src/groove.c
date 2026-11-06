@@ -13,6 +13,15 @@
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
+ *   knobs, in write mode while playing
+ *                        record the selected sound's parameters over the pattern: the left knob
+ *                        sets note length, from 1/32 step to 8 steps, and the right knob bends
+ *                        both tones up to an octave either way
+ *   knobs, holding write while playing
+ *                        same, for the sounds on the current step
+ *   pattern + write      also clears the pattern's recorded knob moves
+ *
+ * Played sounds ring for as long as their key is held. A sound recorded live keeps that length.
  *
  * Stopping saves any changes to the patterns, tempo, swing or chain to flash, with the
  * floppy disk lit on the LCD meanwhile. If saving fails, the LCD shows 960 for a moment, or 961 if
@@ -24,7 +33,9 @@
 #endif
 
 #include "audio.h"
+#include "automation.h"
 #include "patstore.h"
+#include "pitch_table.h"
 #include "po24_lcd.h"
 #include "sine_table.h"
 
@@ -47,9 +58,22 @@
 #define SWING_MAX 95 /* percent of a step that even-numbered steps get delayed */
 #define MIN_STEP_TICKS 8 /* COMP0 takes a few ticks to sync, so never schedule closer than this */
 
+#define CONTROL_SAMPLES 64 /* recompute animated pitches about every 1.4ms */
+#define SMOOTHING_SHIFT 3 /* each update moves 1/8 of the way, smoothing over about 11ms */
+#define KNOB_CENTER 2048
+#define KNOB_DEADZONE 60 /* so a roughly centered knob is exactly the default */
+#define KNOB_ACTIVE_MS 200 /* a knob counts as being turned for this long after it moves */
+#define KNOB_NOISE 12
+
 /* Tones are flat and ring for half a step, with a fade of about 1.4ms at each end to avoid clicks. */
 #define VOICE_AMP 8192
 #define VOICE_FADE_PER_SAMPLE 128
+
+/* Parameter A sets note length, read when a note starts; B bends both tones as it plays. */
+#define PARAM_LENGTH 0
+#define PARAM_PITCH 1
+#define LENGTH_OCTAVES 4 /* length doubles every 127/4 of the knob, from 1/32 step to 8 steps */
+#define HELD_FOREVER 0xFFFFFFFFUL
 
 /* Sounds are laid out 4x4 like a DTMF keypad. */
 static const uint16_t dtmf_low[4] = { 697, 770, 852, 941 };
@@ -78,12 +102,18 @@ static volatile uint16_t skip_next_step; /* sounds just tapped in, not to play a
 static volatile uint32_t ticks_per_step_q8;
 static volatile uint32_t tone_samples;
 static volatile int swing; /* percent */
+static volatile uint32_t samples_into_step, samples_this_step;
+static volatile uint32_t sample_clock;
 
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
+  uint32_t low_base, high_base;
+  int32_t smooth[AUTO_PARAMS]; /* deviation, times 256 */
   uint32_t samples_left;
   int32_t amp;
   int sound;
+  int held; /* by a finger, so it rings until the key's released */
+  uint32_t started_at; /* sample_clock */
 } voice_t;
 static voice_t voices[VOICES];
 
@@ -93,9 +123,86 @@ static int saving;
 static int write_held;
 static volatile int supply_mv;
 
+/* Where playback is, in animation points and 1/256ths towards the next. Swing stretches steps,
+ * so this uses the current step's actual length. Called with audio's interrupt level or masked. */
+static int position(int *fraction)
+{
+  uint32_t gap = samples_this_step ? samples_this_step : 1;
+  uint32_t scaled = samples_into_step * AUTO_POINTS_PER_STEP;
+  uint32_t within = scaled / gap;
+
+  if (within >= AUTO_POINTS_PER_STEP) {
+    within = AUTO_POINTS_PER_STEP - 1;
+    *fraction = 255;
+  } else {
+    *fraction = (int)(((scaled % gap) * 256) / gap);
+  }
+  return step * AUTO_POINTS_PER_STEP + (int)within;
+}
+
+static void animate_voice(voice_t *v, int snap)
+{
+  int fraction;
+  int point = position(&fraction);
+  int32_t target = automation_value(pattern, v->sound, PARAM_PITCH, point, fraction) * 256;
+  int32_t *pitch = &v->smooth[PARAM_PITCH];
+
+  *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
+  uint32_t ratio = pitch_ratio[(*pitch >> 8) + 127];
+  v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
+  v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
+}
+
+/* Note length for a value of -127 to 127, where 0 is half a step: 2^(4 * value / 127) of that. */
+static uint32_t length_samples(int value)
+{
+  uint64_t r = pitch_ratio[value + 127];
+  uint64_t r4 = ((r * r) >> 16) * ((r * r) >> 16) >> 16;
+  uint32_t samples = (uint32_t)((tone_samples * r4) >> 16);
+  return samples > 0 ? samples : 1;
+}
+
+/* The inverse, for a key held this long: the nearest value, by bisection since it only rises. */
+static int length_value(uint32_t samples)
+{
+  int lo = -127, hi = 127;
+
+  while (lo < hi) {
+    int mid = (lo + hi + 128 * 2) / 2 - 128; /* floor, for negatives too */
+    if (length_samples(mid + 1) <= samples) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  /* lo is the largest value not longer than held, unless held is shorter than all of them */
+  if (lo < 127 && samples - length_samples(lo) > length_samples(lo + 1) - samples) {
+    lo++;
+  }
+  return lo;
+}
+
+/* Length as a percentage of a step, for the LCD. */
+static int length_percent(int value)
+{
+  return (int)((uint64_t)length_samples(value) * 50 / (tone_samples ? tone_samples : 1));
+}
+
 int16_t audio_render(void)
 {
+  static int control;
   int32_t mix = 0;
+
+  samples_into_step++;
+  sample_clock++;
+  if (++control >= CONTROL_SAMPLES) {
+    control = 0;
+    for (int i = 0; i < VOICES; i++) {
+      if (voices[i].samples_left > 0 || voices[i].amp > 0) {
+        animate_voice(&voices[i], 0);
+      }
+    }
+  }
 
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
@@ -117,7 +224,8 @@ int16_t audio_render(void)
   return (int16_t)mix;
 }
 
-static void trigger(int s)
+/* Start a sound. From the sequencer its length comes from the recording; a finger holds it. */
+static void start_voice(int s, int held)
 {
   static int oldest;
   int use = -1;
@@ -134,10 +242,52 @@ static void trigger(int s)
   }
   voice_t *v = &voices[use];
   v->sound = s;
-  v->low_step = low_steps[s];
-  v->high_step = high_steps[s];
-  v->samples_left = tone_samples;
+  v->low_base = low_steps[s];
+  v->high_base = high_steps[s];
+  animate_voice(v, 1);
+  if (held) {
+    v->samples_left = HELD_FOREVER;
+  } else {
+    int fraction;
+    int point = position(&fraction);
+    v->samples_left = length_samples(automation_value(pattern, s, PARAM_LENGTH, point, fraction));
+  }
+  v->held = held;
+  v->started_at = sample_clock;
   fired |= 1U << s;
+  __enable_irq();
+}
+
+static void trigger(int s)
+{
+  start_voice(s, 0);
+}
+
+/* Recording a new length for a sound on the current step: change the note already playing
+ * there too, so it's heard now and not a bar later. */
+static void retime_voice(int s, int value)
+{
+  __disable_irq();
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->sound == s && !v->held && v->samples_left > 0) {
+      uint32_t elapsed = sample_clock - v->started_at;
+      uint32_t length = length_samples(value);
+      v->samples_left = length > elapsed ? length - elapsed : 0;
+    }
+  }
+  __enable_irq();
+}
+
+static void release_voice(int s)
+{
+  __disable_irq();
+  for (int i = 0; i < VOICES; i++) {
+    if (voices[i].sound == s && voices[i].held) {
+      voices[i].samples_left = 0;
+      voices[i].held = 0;
+    }
+  }
   __enable_irq();
 }
 
@@ -157,6 +307,7 @@ static void schedule_next_step(void)
   uint32_t gap = (uint32_t)(((uint64_t)ticks_per_step_q8 * share) / 100U);
 
   step_start_tick = next_tick;
+  samples_this_step = (uint32_t)(((uint64_t)gap * SAMPLE_RATE) / (LF_HZ * 256U));
   tick_fraction += gap;
   next_tick = (next_tick + (tick_fraction >> 8)) & _RTC_CNT_MASK;
   tick_fraction &= 0xff;
@@ -170,6 +321,7 @@ static void schedule_next_step(void)
 
 static void fire_step(void)
 {
+  samples_into_step = 0;
   uint16_t bits = patterns[pattern][step] & (uint16_t)~skip_next_step;
   skip_next_step = 0;
   for (int s = 0; s < SOUNDS; s++) {
@@ -191,12 +343,16 @@ void RTC_IRQHandler(void)
   if (!playing) {
     return;
   }
+  /* Audio renders above this level, so it must never see the new step with the old position. */
+  __disable_irq();
   step = (step + 1) % STEPS;
   if (step == 0) {
     chain_position = next_chain_position();
     chain_restart = 0;
     pattern = chain[chain_position];
   }
+  samples_into_step = 0;
+  __enable_irq();
   fire_step();
   schedule_next_step();
 }
@@ -229,7 +385,7 @@ static void rtc_init(void)
   RTC->CTRL = RTC_CTRL_EN;
   RTC->IFC = RTC_IFC_COMP0;
   RTC->IEN = RTC_IEN_COMP0;
-  NVIC_SetPriority(RTC_IRQn, 1);
+  NVIC_SetPriority(RTC_IRQn, APP_IRQ_PRIORITY);
   NVIC_EnableIRQ(RTC_IRQn);
 }
 
@@ -282,6 +438,13 @@ static void cycle_bpm_preset(void)
   set_bpm(presets[0]);
 }
 
+/* Where each held live-recorded key went, so its release can set the note's length there. */
+static struct {
+  int pattern, step;
+  uint32_t pressed_at;
+} live_note[SOUNDS];
+static uint16_t live_held;
+
 /* Add a sound to the step nearest now, in time, so that this stays right with swing. A tap
  * rounded forward has already played, so the cursor skips it when it gets there. */
 static void record_live(int key)
@@ -299,7 +462,27 @@ static void record_live(int key)
     skip_next_step |= (uint16_t)(1U << key);
   }
   patterns[target_pattern][target_step] |= (uint16_t)(1U << key);
+  live_note[key].pattern = target_pattern;
+  live_note[key].step = target_step;
+  live_note[key].pressed_at = sample_clock;
+  live_held |= (uint16_t)(1U << key);
   __enable_irq();
+}
+
+/* A live-recorded key came up: its note is as long as it was held. */
+static void record_live_release(int key)
+{
+  if (!(live_held & (1U << key))) {
+    return;
+  }
+  live_held &= (uint16_t)~(1U << key);
+  int value = length_value(sample_clock - live_note[key].pressed_at);
+  if (automation_write(live_note[key].pattern, key, PARAM_LENGTH,
+                       live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
+    show_message(962);
+  } else {
+    show_message(length_percent(value));
+  }
 }
 
 static void chain_add(int key, int starting_new)
@@ -328,7 +511,7 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   if (playing && (held & KEY_WRITE)) {
     record_live(key);
     sound = key;
-    trigger(key);
+    start_voice(key, 1);
     *write_used = 1;
   } else if (held & KEY_BPM) {
     audio_set_volume(key);
@@ -339,7 +522,7 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
     show_message(key + 1);
   } else if (held & KEY_SOUND) {
     sound = key;
-    trigger(key);
+    start_voice(key, 1);
     show_message(key + 1);
   } else if (write_mode) {
     patterns[pattern][key] ^= 1U << sound;
@@ -348,7 +531,7 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
     }
   } else {
     sound = key;
-    trigger(key);
+    start_voice(key, 1);
   }
 }
 
@@ -460,6 +643,101 @@ static void draw_frame(void)
   lcd_flush();
 }
 
+/* Knob position as a pitch deviation, -127 to 127. */
+static int knob_to_deviation(int knob)
+{
+  int offset = knob - KNOB_CENTER;
+
+  if (offset > -KNOB_DEADZONE && offset < KNOB_DEADZONE) {
+    return 0;
+  }
+  offset += (offset > 0) ? -KNOB_DEADZONE : KNOB_DEADZONE;
+  int value = offset * 127 / (KNOB_CENTER - KNOB_DEADZONE);
+  return value > 127 ? 127 : (value < -127 ? -127 : value);
+}
+
+/* While a knob is being turned during playback, write its value at the cursor. In write mode it
+ * goes to the selected sound, and with write held to whatever's on the current step. Fills in
+ * any points passed since the last write, since knobs read slower than points can go by. */
+static int last_knob[AUTO_PARAMS] = { -1, -1 };
+static int knob_active_ms[AUTO_PARAMS];
+static int last_point[AUTO_PARAMS] = { -1, -1 };
+
+/* A knob only records once it moves from where it was when recording became possible. */
+static void record_knob_disarm(void)
+{
+  for (int a = 0; a < AUTO_PARAMS; a++) {
+    last_knob[a] = -1;
+    knob_active_ms[a] = 0;
+    last_point[a] = -1;
+  }
+}
+
+static void record_knob(int param, int knob, int holding_write, int *write_used)
+{
+  int *active_ms = knob_active_ms;
+  int fraction, point;
+
+  if (last_knob[param] < 0) {
+    last_knob[param] = knob;
+  }
+  int moved = knob - last_knob[param];
+  if (moved > KNOB_NOISE || moved < -KNOB_NOISE) {
+    last_knob[param] = knob;
+    active_ms[param] = KNOB_ACTIVE_MS;
+  } else if (active_ms[param] > 0) {
+    active_ms[param] -= KNOB_MS;
+  }
+  if (active_ms[param] <= 0) {
+    last_point[param] = -1;
+    return;
+  }
+
+  __disable_irq();
+  point = position(&fraction);
+  uint16_t on_step = patterns[pattern][step];
+  int this_pattern = pattern;
+  int step_start = step * AUTO_POINTS_PER_STEP;
+  __enable_irq();
+
+  int value = knob_to_deviation(knob);
+  int from = last_point[param] < 0 ? point : (last_point[param] + 1) % AUTO_POINTS;
+  int count = (point - from + AUTO_POINTS) % AUTO_POINTS + 1;
+  if (count > AUTO_POINTS_PER_STEP * 2) {
+    from = point; /* it jumped, as when a bar wrapped: don't smear across the pattern */
+    count = 1;
+  }
+  last_point[param] = point;
+
+  uint16_t sounds = holding_write ? on_step : (uint16_t)(1U << sound);
+  int full = 0;
+  for (int s = 0; s < SOUNDS; s++) {
+    if (sounds & (1U << s)) {
+      for (int i = 0; i < count; i++) {
+        full |= automation_write(this_pattern, s, param, from + i, value);
+      }
+      /* Length is read as a note starts, which the cursor has passed by the time the knob is
+       * read: set it at this step's start, and on the note sounding now. */
+      if (param == PARAM_LENGTH) {
+        full |= automation_write(this_pattern, s, param, step_start, value);
+        if (on_step & (1U << s)) {
+          retime_voice(s, value);
+        }
+      }
+    }
+  }
+  if (holding_write) {
+    *write_used = 1;
+  }
+  if (full) {
+    show_message(962);
+  } else if (param == PARAM_LENGTH) {
+    show_message(length_percent(value));
+  } else {
+    show_message(value < 0 ? -value : value);
+  }
+}
+
 /* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
 static void save_changes(void)
 {
@@ -470,7 +748,7 @@ static void save_changes(void)
   for (int i = 0; i < CHAIN_MAX; i++) {
     store.settings[SETTING_CHAIN + i] = (i < chain_length) ? chain[i] : 0;
   }
-  if (!patstore_changed(&store)) {
+  if (!patstore_changed(&store) && !automation_changed()) {
     return;
   }
   supply_mv = supply_read_mv();
@@ -484,7 +762,7 @@ static void save_changes(void)
     led_level[i] = LED_OFF;
   }
   delay_us(SAVE_FADE_MS * 1000);
-  if (patstore_save(&store)) {
+  if (patstore_save(&store) || (automation_changed() && automation_save())) {
     show_message(960);
   }
   delay_us((SAVE_SHOW_MS - SAVE_FADE_MS) * 1000);
@@ -512,6 +790,7 @@ int main(void)
     voices[s % VOICES].sound = -1;
   }
   patstore_load(&store);
+  automation_load();
   if (store.settings[SETTING_BPM] >= BPM_MIN && store.settings[SETTING_BPM] <= BPM_MAX) {
     bpm = store.settings[SETTING_BPM];
   }
@@ -541,6 +820,10 @@ int main(void)
     last_keys = keys;
 
     for (int i = 0; i < 16; i++) {
+      if (released & (1UL << i)) {
+        release_voice(i);
+        record_live_release(i);
+      }
       if (pressed & (1UL << i)) {
         number_key(i, keys, &write_used, &chain_started);
         bpm_used |= (keys & KEY_BPM) != 0;
@@ -563,6 +846,7 @@ int main(void)
         for (int i = 0; i < STEPS; i++) {
           patterns[pattern][i] = 0;
         }
+        automation_clear_pattern(pattern);
         write_used = 1;
       }
     }
@@ -600,6 +884,17 @@ int main(void)
     if ((released & KEY_BPM) && !bpm_used) {
       cycle_bpm_preset();
       show_message(bpm);
+    }
+
+    if (playing && !(keys & KEY_BPM) && (write_mode || (keys & KEY_WRITE))) {
+      static int record_ms;
+      if (++record_ms >= KNOB_MS) {
+        record_ms = 0;
+        record_knob(0, knob_read(KNOB_LEFT), (keys & KEY_WRITE) != 0, &write_used);
+        record_knob(1, knob_read(KNOB_RIGHT), (keys & KEY_WRITE) != 0, &write_used);
+      }
+    } else {
+      record_knob_disarm();
     }
 
     update_leds(keys);

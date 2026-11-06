@@ -51,6 +51,7 @@ static void fault_handler(void)
 void USART1_TX_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
 void TIMER1_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
 void RTC_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
+void PendSV_Handler(void) __attribute__((weak, alias("fault_handler")));
 
 __attribute__((section(".vectors"), used))
 static void (*const vectors[16 + EXT_IRQ_COUNT])(void) = {
@@ -65,7 +66,7 @@ static void (*const vectors[16 + EXT_IRQ_COUNT])(void) = {
   fault_handler, /* SVCall */
   fault_handler, /* DebugMon */
   0,
-  fault_handler, /* PendSV */
+  PendSV_Handler,
   fault_handler, /* SysTick */
   [16 + TIMER1_IRQn] = TIMER1_IRQHandler,
   [16 + USART1_TX_IRQn] = USART1_TX_IRQHandler,

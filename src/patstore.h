@@ -23,4 +23,11 @@ int patstore_changed(const store_t *store);
  * interrupts off, so only call this when a hiccup won't be heard. */
 int patstore_save(const store_t *store);
 
+/* Raw flash access for other saved data. Addresses below patstore_area_start() are free, down
+ * to the firmware's limit in the linker script. */
+#define AUTOMATION_BANK_BYTES (2048U * 9)
+uint32_t *patstore_area_start(void);
+int patstore_erase_area(uint32_t *start, uint32_t bytes);
+int patstore_write_word(uint32_t *address, uint32_t value); /* 0 if it reads back right */
+
 #endif

@@ -297,9 +297,15 @@ uint32_t audio_phase_step(uint32_t hz)
   return (uint32_t)(((uint64_t)hz << 32) / SAMPLE_RATE);
 }
 
-/* Runs in the USART TX interrupt: at 16 bits per frame the buffer only lasts about 10us, too
- * short to share a loop with key scanning or LCD updates. Underruns glitch the I2S clocks,
- * which seems to silence the codec. */
+/* The USART TX interrupt feeds I2S: at 16 bits per frame its buffer only lasts about 10us.
+ * Underruns glitch the I2S clocks, which seems to silence the codec, so this only hands over
+ * samples rendered ahead. Rendering happens in batches in PendSV, below the LED scan, so its
+ * cost only has to fit on average rather than within every sample. */
+#define RING 64 /* 1.4ms */
+#define RING_MASK (RING - 1)
+static int16_t ring[RING];
+static volatile uint32_t ring_head, ring_tail;
+
 void USART1_TX_IRQHandler(void)
 {
   static int16_t sample;
@@ -308,7 +314,24 @@ void USART1_TX_IRQHandler(void)
   USART1->TXDOUBLE = (uint16_t)sample;
   right = !right;
   if (!right) {
-    sample = audio_render(); /* the same sample goes to both channels */
+    uint32_t tail = ring_tail;
+    if (tail != ring_head) { /* if it ever runs dry, repeat a sample rather than stall I2S */
+      sample = ring[tail];
+      ring_tail = tail = (tail + 1) & RING_MASK;
+    }
+    if (((ring_head - tail) & RING_MASK) < RING / 2) {
+      SCB->ICSR = SCB_ICSR_PENDSVSET_Msk;
+    }
+  }
+}
+
+void PendSV_Handler(void)
+{
+  uint32_t head = ring_head;
+
+  while (((head + 1) & RING_MASK) != ring_tail) {
+    ring[head] = audio_render(); /* the same sample goes to both channels */
+    ring_head = head = (head + 1) & RING_MASK;
   }
 }
 
@@ -321,6 +344,7 @@ void audio_init(void)
   i2s_init();
   USART1->IEN = USART_IEN_TXBL;
   NVIC_SetPriority(USART1_TX_IRQn, 0);
+  NVIC_SetPriority(PendSV_IRQn, AUDIO_RENDER_PRIORITY);
   NVIC_EnableIRQ(USART1_TX_IRQn);
   i2c_init();
   codec_init();

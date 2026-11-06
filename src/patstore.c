@@ -115,6 +115,32 @@ static int write_checked(uint32_t *address, uint32_t value)
   return (flash_write_word(address, value) == 0 && *address == value) ? 0 : -1;
 }
 
+uint32_t *patstore_area_start(void)
+{
+  return log_page(0);
+}
+
+int patstore_erase_area(uint32_t *start, uint32_t bytes)
+{
+  for (uint32_t offset = 0; offset < bytes; offset += PAGE_BYTES) {
+    uint32_t *page = start + offset / 4;
+    for (uint32_t i = 0; i < PAGE_WORDS; i++) {
+      if (page[i] != BLANK) {
+        if (flash_erase_page(page)) {
+          return -1;
+        }
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+int patstore_write_word(uint32_t *address, uint32_t value)
+{
+  return write_checked(address, value);
+}
+
 void patstore_load(store_t *store)
 {
   active_page = -1;

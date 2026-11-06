@@ -1,7 +1,7 @@
 MEMORY
 {
-  /* 128K on the smallest part, less the 16K top for saved patterns (see patstore.c) */
-  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 112K
+  /* 128K on the smallest part, less 52K at the top for saved patterns and knob animation */
+  FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 76K
   RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 32K
 }
 

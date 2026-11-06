@@ -6,7 +6,7 @@
 
 /* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs.
  * Pulse lengths set brightness, close to the stock firmware's 3/16/42us. */
-#define LED_LOW_US 4
+#define LED_LOW_US 2
 #define LED_MED_US 16
 #define LED_HIGH_US 40
 #define LED_ROW_US 250
@@ -90,7 +90,7 @@ void led_scan_start(void)
   CMU->HFPERCLKEN0 |= CMU_HFPERCLKEN0_TIMER1;
   TIMER1->TOP = LED_ROW_US * cpu_mhz;
   TIMER1->IEN = TIMER_IEN_OF;
-  NVIC_SetPriority(TIMER1_IRQn, 2);
+  NVIC_SetPriority(TIMER1_IRQn, 1); /* above audio rendering, which runs long; pulses are 2us */
   NVIC_EnableIRQ(TIMER1_IRQn);
   TIMER1->CMD = TIMER_CMD_START;
 }
