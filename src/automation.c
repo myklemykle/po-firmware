@@ -151,6 +151,40 @@ void automation_move_to_instrument(int instrument)
   __enable_irq();
 }
 
+void automation_clear_lane(int pattern, int sound, int kind)
+{
+  __disable_irq();
+  int lane = lane_of[pattern][sound][kind];
+  if (lane != NO_LANE) {
+    image.keys[lane] = LANE_FREE;
+    lane_of[pattern][sound][kind] = NO_LANE;
+    dirty = 1;
+  }
+  __enable_irq();
+}
+
+int automation_copy_pattern(int from, int to, int instrument)
+{
+  if (from == to) {
+    return 0;
+  }
+  automation_clear_pattern(to, instrument);
+  for (int s = 0; s < 16; s++) {
+    for (int a = AUTO_PARAMS * instrument; a < AUTO_PARAMS * (instrument + 1); a++) {
+      int lane = lane_of[from][s][a];
+      if (lane == NO_LANE) {
+        continue;
+      }
+      for (int i = 0; i < AUTO_POINTS; i++) {
+        if (automation_write(to, s, a, i, image.points[lane][i])) {
+          return -1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 void automation_clear_pattern(int pattern, int instrument)
 {
   __disable_irq();

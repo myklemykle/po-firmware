@@ -1,38 +1,61 @@
 /* A simple 16-step sequencer with two instruments: A plays DTMF tones, B plays drum samples.
- * Each pattern has a layer of notes for each, and both play. Most controls work on the current
- * instrument's layer.
+ * Each pattern has a layer of notes for each. The two sides are independent sequencers sharing
+ * a tempo and a step clock: each has its own selected pattern and chain, and can start and stop
+ * on its own. Most controls work on the current instrument's side.
  *
  *   number keys          play a sound and select it
  *   write                toggle write mode, where number keys toggle that step for the sound
  *   write held + number  while playing, record that sound on the nearest step
- *   play                 start or stop
- *   pattern + numbers    make a chain: the first press in a hold starts a new one, and each
- *                        press adds a pattern. Playback loops the chain. While playing, it
- *                        takes over at the end of the bar. Picking one pattern is a chain of one.
- *   pattern + write      clear the current instrument's layer of the pattern
+ *   play                 start both sides, or stop everything
+ *   sound + pattern + play
+ *                        start or stop just the current side. It stops at once. It starts at
+ *                        once if nothing's playing, or else at the top of the other side's bar,
+ *                        with its little guy on the LCD flashing until then
+ *   pattern + numbers    make a chain for the current side, up to 16: the first press in a hold
+ *                        starts a new one, and each press adds a pattern. Playback loops the
+ *                        chain. While playing, it takes over at the end of the bar. Picking one
+ *                        pattern is a chain of one.
+ *   solo + write         erase the current pattern, on the current instrument
+ *   pattern + write + number
+ *                        copy the current pattern there, on the current instrument
  *   sound + number       select a sound
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
- *   sound + pattern + left knob
- *                        pick the instrument: left half A, right half B
- *   number + knobs, on B trim that sound: left moves its start, right its end, anywhere in its
- *                        recording, shown in hundredths of a second. Slow turns move finely and
- *                        fast ones far. When a knob comes to rest the change plays: the first
- *                        moment from the start, or the last up to the end
+ *   sound + pattern      switch instrument, between A and B, on letting go unless play was
+ *                        pressed meanwhile
+ *   sound + knobs, on B  trim the selected sound: left moves its start, right its end, anywhere
+ *                        in its recording, shown in hundredths of a second. Slow turns move
+ *                        finely and fast ones far. When a knob comes to rest the change plays:
+ *                        the first moment from the start, or the last up to the end. Pressing a
+ *                        number meanwhile selects and trims that sound instead. Trims are not
+ *                        animated
  *   knobs, in write mode while playing
- *                        record the selected sound's parameters over the pattern: the left knob
- *                        sets note length, from 1/32 step to 8 steps, and the right knob bends
- *                        both tones up to an octave either way
+ *                        record the selected sound's parameters over the pattern. On A the left
+ *                        knob sets note length, from 1/32 step to 8 steps, and the right bends
+ *                        both tones up to an octave either way. On B the left is a filter, low-
+ *                        pass left of center and high-pass right of it, and the right is speed,
+ *                        up to an octave either way
  *   knobs, holding write while playing
- *                        same, for the sounds on the current step
- *   pattern + write      also clears that layer's recorded knob moves
+ *                        same, for every sound that's sounding
+ *   numbers + knobs, on B
+ *                        while playing, change those sounds' filter and speed as they play, for
+ *                        as long as the keys are held; with write held too, it records. While
+ *                        stopped, set those sounds' own filter and speed, clearing the current
+ *                        pattern's recorded moves of whichever the knob sets, so the setting
+ *                        holds over the whole pattern. Recorded moves in other patterns go up
+ *                        and down from it. These save when the keys are let go
+ *
+ * The tape deck on the LCD shows while trimming, and while knob moves are being recorded.
+ *   erasing and copying  take that instrument's recorded knob moves along
  *
  * Played sounds ring for as long as their key is held. A sound recorded live keeps that length.
- * On B, knob length is four times A's, from 1/8 step to 32, so the default lets most drums ring.
+ * On B, a drum always plays its whole region.
  *
- * Stopping saves any changes to the patterns, tempo, swing or chain to flash, with the
+ * The VU meters show each instrument's level: A on the left, B on the right.
+ *
+ * Stopping everything saves any changes to the patterns, tempo, swing or chains to flash, with the
  * floppy disk lit on the LCD meanwhile. If saving fails, the LCD shows 960 for a moment, or 961 if
  * the supply is too low to write safely. Tempo comes from the 32kHz watch crystal. If it
  * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
@@ -44,6 +67,7 @@
 #include "audio.h"
 #include "automation.h"
 #include "drum_kit.h"
+#include "filter_table.h"
 #include "patstore.h"
 #include "pitch_table.h"
 #include "po24_lcd.h"
@@ -80,8 +104,11 @@
 #define VOICE_FADE_PER_SAMPLE 128
 
 /* Parameter A sets note length, read when a note starts; B bends both tones as it plays. */
-#define PARAM_LENGTH 0
+#define PARAM_LENGTH 0 /* on A */
+#define PARAM_FILTER 0 /* on B */
 #define PARAM_PITCH 1
+#define FILTER_DAMP 22938 /* 0.7 in Q15: a Q of about 1.4, some resonance without ringing */
+enum { FILTER_OFF, FILTER_LOW, FILTER_HIGH };
 #define KIND(param, inst) ((param) + AUTO_PARAMS * (inst)) /* its automation lane kind */
 #define LENGTH_OCTAVES 4 /* length doubles every 127/4 of the knob, from 1/32 step to 8 steps */
 #define HELD_FOREVER 0xFFFFFFFFUL
@@ -93,35 +120,48 @@ static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
 
 /* Each step holds a bit per sound. The instrument went where logs from before it hold the unused
  * end of the chain, a 0 that means A. Trims follow, a start and end per sound as an offset into
- * its recording plus 1, so 0 means untrimmed. */
+ * its recording plus 1, so 0 means untrimmed. A's chain kept the old chain's place, which used
+ * to run to 63 entries, so B's went after the trims. */
 enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN, SETTING_CHAIN_LENGTH, SETTING_CHAIN };
+#define SETTING_OLD_CHAIN_END 67
 #define SETTING_INSTRUMENT 67
 #define SETTING_TRIM 68
+#define SETTING_B_CHAIN_LENGTH 100
+#define SETTING_B_CHAIN 101
+#define SETTING_B_BASE 117 /* each B sound's own filter and speed, as int16 */
 static store_t store;
 static uint16_t (*const layers)[STORE_PATTERNS][STORE_STEPS] = store.patterns;
 #define patterns (layers[instrument]) /* the layer being edited */
-static uint8_t pattern, sound;
+static uint8_t sound;
 
 enum { INSTRUMENT_TONES, INSTRUMENT_DRUMS };
 static volatile int instrument;
 #define KIT_STEP 32768U /* the kit is at half the audio rate: half a sample per output sample, Q16 */
-#define LENGTH_DRUM_SHIFT 2 /* B's lengths are 4x A's */
-#define INSTRUMENT_HYSTERESIS 150
 #define KIT_RATE (SAMPLE_RATE / 2)
 
 /* Where each drum plays from and to, in kit_data. */
 static uint32_t region_start[KIT_SOUNDS], region_end[KIT_SOUNDS];
 #define REGION_MIN (KIT_RATE / 100) /* 10ms */
-#define AUDITION_SAMPLES (KIT_RATE * 3 / 10) /* 300ms */
+#define AUDITION_SAMPLES (KIT_RATE * 6 / 10) /* 600ms */
 #define TRIM_ACCEL 16 /* knob counts per reading that double a trim's speed */
 #define AUDITION_REST_MS 150 /* a knob this still has stopped moving */
 
-#define CHAIN_MAX (SETTING_INSTRUMENT - SETTING_CHAIN)
-static uint8_t chain[CHAIN_MAX];
-static int chain_length = 1, chain_position;
-static int chain_restart; /* a new chain starts at the end of this bar */
+/* Each instrument's side: its own pattern, chain and transport. */
+#define CHAIN_MAX 16
+typedef struct {
+  uint8_t chain[CHAIN_MAX];
+  int chain_length, chain_position;
+  int chain_restart; /* a new chain starts at the end of this bar */
+  volatile int playing;
+  volatile int waiting; /* to start at the top of the next bar */
+  volatile uint8_t pattern;
+} side_t;
+static side_t sides[STORE_LAYERS] = { { .chain_length = 1 }, { .chain_length = 1 } };
+#define cur (sides[instrument]) /* the side being edited */
+static const uint16_t chain_length_setting[STORE_LAYERS] = { SETTING_CHAIN_LENGTH, SETTING_B_CHAIN_LENGTH };
+static const uint16_t chain_setting[STORE_LAYERS] = { SETTING_CHAIN, SETTING_B_CHAIN };
 
-static volatile int playing;
+static volatile int playing; /* the step clock, running while either side plays or waits */
 static volatile int step;
 static volatile uint16_t fired; /* sounds triggered, for the display to pick up */
 static int write_mode;
@@ -148,10 +188,25 @@ typedef struct {
   int plain; /* an audition: no recorded pitch */
   const int8_t *sample; /* B: its drum, position in Q16 source samples */
   uint32_t sample_pos, sample_end, sample_step;
+  int filter_mode;
+  int32_t filter_coef, filter_low, filter_band;
 } voice_t;
 static voice_t voices[VOICES];
 
-static uint8_t bar_heights[8], eq_a, eq_b;
+/* Each B sound's own value for each parameter, set with the knobs while stopped. Recorded moves
+ * add to it. */
+static volatile int8_t base_value[SOUNDS][AUTO_PARAMS];
+
+static int trim_mode; /* the knobs are trimming, for the tape deck */
+static int tape_ms; /* knob moves were recorded this recently */
+
+/* Knob values played live onto sounds whose keys are held, overriding what's recorded. */
+static volatile int8_t live_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+static volatile uint8_t live_on[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+
+static uint8_t bar_heights[8];
+static volatile int32_t peak[STORE_LAYERS]; /* each instrument's level, decaying */
+#define PEAK_DECAY_SHIFT 11 /* falls by 1/2048 a sample: about 44ms to drop by 1/e */
 static int message_ms, message_value;
 static int saving;
 static int write_held;
@@ -174,67 +229,110 @@ static int position(int *fraction)
   return step * AUTO_POINTS_PER_STEP + (int)within;
 }
 
+/* A parameter's value now, times 256: played live, recorded, or 0 for an audition. */
+static int32_t param_target(const voice_t *v, int param, int point, int fraction)
+{
+  int base = v->instrument == INSTRUMENT_DRUMS ? base_value[v->sound][param] : 0;
+
+  if (live_on[v->instrument][v->sound][param]) {
+    return live_value[v->instrument][v->sound][param] * 256;
+  }
+  /* Recorded moves belong to a place in the pattern, which a stopped side doesn't have: stopped,
+   * a sound plays as set, as auditions do. */
+  if (v->plain || !sides[v->instrument].playing) {
+    return base * 256;
+  }
+  int kind = KIND(param, v->instrument);
+  int value = base + automation_value(sides[v->instrument].pattern, v->sound, kind, point, fraction);
+  return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
+}
+
+/* Back to -127 to 127, rounded so that smoothing settles on 0 rather than just below it. */
+static int smoothed(int32_t value)
+{
+  return (value + 128) >> 8;
+}
+
 static void animate_voice(voice_t *v, int snap)
 {
   int fraction;
   int point = position(&fraction);
-  int kind = KIND(PARAM_PITCH, v->instrument);
-  int32_t target = v->plain ? 0 : automation_value(pattern, v->sound, kind, point, fraction) * 256;
+  int32_t target = param_target(v, PARAM_PITCH, point, fraction);
   int32_t *pitch = &v->smooth[PARAM_PITCH];
 
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
-  uint32_t ratio = pitch_ratio[(*pitch >> 8) + 127];
+  uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
     v->sample_step = (KIT_STEP * ratio) >> 16;
+    int32_t *filter = &v->smooth[PARAM_FILTER];
+    target = param_target(v, PARAM_FILTER, point, fraction);
+    *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
+    int value = smoothed(*filter);
+    if (value == 0) {
+      v->filter_mode = FILTER_OFF;
+      v->filter_low = v->filter_band = 0;
+    } else if (value < 0) {
+      v->filter_mode = FILTER_LOW;
+      v->filter_coef = lowpass_coef[-value];
+    } else {
+      v->filter_mode = FILTER_HIGH;
+      v->filter_coef = highpass_coef[value];
+    }
   } else {
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
     v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
   }
 }
 
-/* Note length for a value of -127 to 127, where 0 is half a step on A and two on B, times
- * 2^(4 * value / 127). */
-static uint32_t length_samples(int value, int inst)
+/* What a length of 0 means: half a step on A, a drum's whole region on B (at half rate). */
+static uint32_t length_base(int inst, int s)
+{
+  return inst == INSTRUMENT_DRUMS ? (region_end[s] - region_start[s]) * 2 : tone_samples;
+}
+
+/* Note length for a value of -127 to 127: the base times 2^(4 * value / 127). On B anything
+ * longer than the region just plays all of it. */
+static uint32_t length_samples(int value, int inst, int s)
 {
   uint64_t r = pitch_ratio[value + 127];
   uint64_t r4 = ((r * r) >> 16) * ((r * r) >> 16) >> 16;
-  uint32_t samples = (uint32_t)((tone_samples * r4) >> 16);
-  if (inst == INSTRUMENT_DRUMS) {
-    samples <<= LENGTH_DRUM_SHIFT;
-  }
+  uint32_t samples = (uint32_t)((length_base(inst, s) * r4) >> 16);
   return samples > 0 ? samples : 1;
 }
 
 /* The inverse, for a key held this long: the nearest value, by bisection since it only rises. */
-static int length_value(uint32_t samples, int inst)
+static int length_value(uint32_t samples, int inst, int s)
 {
   int lo = -127, hi = 127;
 
   while (lo < hi) {
     int mid = (lo + hi + 128 * 2) / 2 - 128; /* floor, for negatives too */
-    if (length_samples(mid + 1, inst) <= samples) {
+    if (length_samples(mid + 1, inst, s) <= samples) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
   /* lo is the largest value not longer than held, unless held is shorter than all of them */
-  if (lo < 127 && samples - length_samples(lo, inst) > length_samples(lo + 1, inst) - samples) {
+  if (lo < 127 && samples - length_samples(lo, inst, s) > length_samples(lo + 1, inst, s) - samples) {
     lo++;
   }
   return lo;
 }
 
-/* Length as a percentage of a step, for the LCD. */
-static int length_percent(int value, int inst)
+/* Length for the LCD: on A a percentage of a step, on B of the region, which is all it plays. */
+static int length_percent(int value, int inst, int s)
 {
-  return (int)((uint64_t)length_samples(value, inst) * 50 / (tone_samples ? tone_samples : 1));
+  uint32_t base = length_base(inst, s);
+  int percent = (int)((uint64_t)length_samples(value, inst, s) * (inst == INSTRUMENT_DRUMS ? 100 : 50)
+                      / (base ? base : 1));
+  return (inst == INSTRUMENT_DRUMS && percent > 100) ? 100 : percent;
 }
 
 int16_t audio_render(void)
 {
   static int control;
-  int32_t mix = 0;
+  int32_t mix = 0, part[STORE_LAYERS] = { 0, 0 };
 
   samples_into_step++;
   sample_clock++;
@@ -273,16 +371,30 @@ int16_t audio_render(void)
       }
       int32_t a = v->sample[at], b = v->sample[at + 1];
       int32_t blend = a * 256 + (b - a) * (int32_t)((v->sample_pos >> 8) & 0xff);
-      mix += (blend * v->amp) >> 15;
+      if (v->filter_mode != FILTER_OFF) {
+        /* Chamberlin state variable filter, at half level for headroom in its resonance. */
+        int32_t in = blend >> 1;
+        v->filter_low += (v->filter_coef * v->filter_band) >> 15;
+        int32_t high = in - v->filter_low - ((FILTER_DAMP * v->filter_band) >> 15);
+        v->filter_band += (v->filter_coef * high) >> 15;
+        blend = (v->filter_mode == FILTER_LOW ? v->filter_low : high) * 2;
+      }
+      part[INSTRUMENT_DRUMS] += (blend * v->amp) >> 15;
       v->sample_pos += v->sample_step;
       continue;
     }
     int32_t tone = (sine_table[v->low_phase >> 24] + sine_table[v->high_phase >> 24]) / 2;
-    mix += (tone * v->amp) >> 15;
+    part[INSTRUMENT_TONES] += (tone * v->amp) >> 15;
     v->low_phase += v->low_step;
     v->high_phase += v->high_step;
   }
-  return (int16_t)mix;
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    int32_t level = part[inst] < 0 ? -part[inst] : part[inst];
+    /* The +1 lets it fall the last bit of the way, which the shift alone never would. */
+    peak[inst] = level > peak[inst] ? level : peak[inst] - (peak[inst] >> PEAK_DECAY_SHIFT) - (peak[inst] > 0);
+    mix += part[inst];
+  }
+  return (int16_t)(mix > 32767 ? 32767 : (mix < -32768 ? -32768 : mix));
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
@@ -310,18 +422,19 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
     v->sample = &kit_data[from];
     v->sample_end = to - from;
     v->sample_pos = 0;
+    v->filter_low = v->filter_band = 0;
   } else {
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];
   }
   animate_voice(v, 1);
-  if (held || plain) {
-    v->samples_left = HELD_FOREVER; /* an audition ends with its sample */
+  if (held || plain || inst == INSTRUMENT_DRUMS) {
+    v->samples_left = HELD_FOREVER; /* a drum ends with its region */
   } else {
     int fraction;
     int point = position(&fraction);
     int kind = KIND(PARAM_LENGTH, inst);
-    v->samples_left = length_samples(automation_value(pattern, s, kind, point, fraction), inst);
+    v->samples_left = length_samples(automation_value(sides[inst].pattern, s, kind, point, fraction), inst, s);
   }
   v->held = held;
   v->started_at = sample_clock;
@@ -354,7 +467,7 @@ static void retime_voice(int s, int value)
     voice_t *v = &voices[i];
     if (v->sound == s && v->instrument == instrument && !v->held && v->samples_left > 0) {
       uint32_t elapsed = sample_clock - v->started_at;
-      uint32_t length = length_samples(value, v->instrument);
+      uint32_t length = length_samples(value, v->instrument, s);
       v->samples_left = length > elapsed ? length - elapsed : 0;
     }
   }
@@ -405,8 +518,11 @@ static void fire_step(void)
 {
   samples_into_step = 0;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
-    uint16_t bits = layers[inst][pattern][step] & (uint16_t)~skip_next_step[inst];
+    uint16_t bits = layers[inst][sides[inst].pattern][step] & (uint16_t)~skip_next_step[inst];
     skip_next_step[inst] = 0;
+    if (!sides[inst].playing) {
+      continue;
+    }
     for (int s = 0; s < SOUNDS; s++) {
       if (bits & (1U << s)) {
         start_voice_on(inst, s, 0);
@@ -416,9 +532,9 @@ static void fire_step(void)
 }
 
 /* Which chain position plays after this bar. */
-static int next_chain_position(void)
+static int next_chain_position(const side_t *d)
 {
-  return chain_restart ? 0 : (chain_position + 1) % chain_length;
+  return d->chain_restart ? 0 : (d->chain_position + 1) % d->chain_length;
 }
 
 void RTC_IRQHandler(void)
@@ -431,9 +547,18 @@ void RTC_IRQHandler(void)
   __disable_irq();
   step = (step + 1) % STEPS;
   if (step == 0) {
-    chain_position = next_chain_position();
-    chain_restart = 0;
-    pattern = chain[chain_position];
+    for (int inst = 0; inst < STORE_LAYERS; inst++) {
+      side_t *d = &sides[inst];
+      if (d->waiting) {
+        d->waiting = 0;
+        d->playing = 1;
+        d->chain_position = 0;
+      } else if (d->playing) {
+        d->chain_position = next_chain_position(d);
+      }
+      d->chain_restart = 0;
+      d->pattern = d->chain[d->chain_position];
+    }
   }
   samples_into_step = 0;
   __enable_irq();
@@ -441,12 +566,18 @@ void RTC_IRQHandler(void)
   schedule_next_step();
 }
 
-static void start(void)
+/* Start the clock from the top with these sides playing, a bit each. */
+static void start(int which)
 {
   NVIC_DisableIRQ(RTC_IRQn);
-  chain_position = 0;
-  chain_restart = 0;
-  pattern = chain[0];
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    side_t *d = &sides[inst];
+    d->playing = (which >> inst) & 1;
+    d->waiting = 0;
+    d->chain_position = 0;
+    d->chain_restart = 0;
+    d->pattern = d->chain[0];
+  }
   step = 0;
   skip_next_step[0] = skip_next_step[1] = 0;
   tick_fraction = 0;
@@ -455,6 +586,59 @@ static void start(void)
   playing = 1;
   fire_step();
   NVIC_EnableIRQ(RTC_IRQn);
+}
+
+/* Silence what a side's sequence is playing; fingers keep what they hold. */
+static void cut_voices(int inst)
+{
+  __disable_irq();
+  for (int i = 0; i < VOICES; i++) {
+    if (voices[i].instrument == inst && !voices[i].held) {
+      voices[i].samples_left = 0;
+    }
+  }
+  __enable_irq();
+}
+
+static void stop_all(void)
+{
+  NVIC_DisableIRQ(RTC_IRQn);
+  playing = 0;
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    sides[inst].playing = sides[inst].waiting = 0;
+  }
+  NVIC_EnableIRQ(RTC_IRQn);
+}
+
+/* Start or stop one side. Returns 1 if that stopped everything. */
+static int toggle_side(int inst)
+{
+  side_t *d = &sides[inst];
+  int other = !inst;
+
+  if (d->playing || d->waiting) {
+    NVIC_DisableIRQ(RTC_IRQn);
+    d->playing = d->waiting = 0;
+    NVIC_EnableIRQ(RTC_IRQn);
+    cut_voices(inst);
+    if (sides[other].playing) {
+      return 0;
+    }
+    if (sides[other].waiting) {
+      start(1 << other); /* nothing left to wait for */
+      return 0;
+    }
+    stop_all();
+    return 1;
+  }
+  if (playing) {
+    NVIC_DisableIRQ(RTC_IRQn);
+    d->waiting = 1;
+    NVIC_EnableIRQ(RTC_IRQn);
+  } else {
+    start(1 << inst);
+  }
+  return 0;
 }
 
 static void rtc_init(void)
@@ -483,8 +667,11 @@ static void adc_init(void)
   ADC0->CTRL = (47UL << _ADC_CTRL_TIMEBASE_SHIFT) | (3UL << _ADC_CTRL_PRESC_SHIFT); /* 12MHz */
 }
 
+static uint32_t adc_input = 0xffffffffUL; /* the channel last converted, so knob_read knows */
+
 static int supply_read_mv(void)
 {
+  adc_input = 0xffffffffUL;
   ADC0->SINGLECTRL = ADC_SINGLECTRL_INPUTSEL_VDDDIV3 | ADC_SINGLECTRL_RES_12BIT
                      | ADC_SINGLECTRL_REF_1V25 | ADC_SINGLECTRL_AT_32CYCLES;
   ADC0->CMD = ADC_CMD_SINGLESTART;
@@ -493,12 +680,21 @@ static int supply_read_mv(void)
   return (int)(ADC0->SINGLEDATA * 3 * 1250 / 4095);
 }
 
+/* The pots are high impedance: in a short acquisition the sampling capacitor keeps some of the
+ * last channel's voltage, so one knob dragged the other along. Sample for longer, and throw
+ * away the first conversion after changing channel. */
 static int knob_read(uint32_t knob)
 {
+  int conversions = knob == adc_input ? 1 : 2;
+
+  adc_input = knob;
   ADC0->SINGLECTRL = knob | ADC_SINGLECTRL_RES_12BIT
-                     | ADC_SINGLECTRL_REF_VDD | ADC_SINGLECTRL_AT_32CYCLES;
-  ADC0->CMD = ADC_CMD_SINGLESTART;
-  while (!(ADC0->STATUS & ADC_STATUS_SINGLEDV)) {
+                     | ADC_SINGLECTRL_REF_VDD | ADC_SINGLECTRL_AT_256CYCLES;
+  while (conversions--) {
+    ADC0->CMD = ADC_CMD_SINGLESTART;
+    while (!(ADC0->STATUS & ADC_STATUS_SINGLEDV)) {
+    }
+    (void)ADC0->SINGLEDATA;
   }
   return (int)ADC0->SINGLEDATA;
 }
@@ -537,11 +733,11 @@ static void record_live(int key)
   uint32_t elapsed = (RTC->CNT - step_start_tick) & _RTC_CNT_MASK;
   uint32_t gap = (next_tick - step_start_tick) & _RTC_CNT_MASK;
   int target_step = step;
-  int target_pattern = pattern;
+  int target_pattern = cur.pattern;
   if (elapsed * 2 >= gap) {
     target_step = (step + 1) % STEPS;
-    if (target_step == 0) {
-      target_pattern = chain[next_chain_position()];
+    if (target_step == 0 && cur.playing) {
+      target_pattern = cur.chain[next_chain_position(&cur)];
     }
     skip_next_step[instrument] |= (uint16_t)(1U << key);
   }
@@ -560,40 +756,67 @@ static void record_live_release(int key)
     return;
   }
   live_held &= (uint16_t)~(1U << key);
-  int value = length_value(sample_clock - live_note[key].pressed_at, instrument);
+  if (instrument != INSTRUMENT_TONES) {
+    return; /* B has no length: a drum plays its whole region */
+  }
+  int value = length_value(sample_clock - live_note[key].pressed_at, instrument, key);
   if (automation_write(live_note[key].pattern, key, KIND(PARAM_LENGTH, instrument),
                        live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
     show_message(962);
   } else {
-    show_message(length_percent(value, instrument));
+    show_message(length_percent(value, instrument, key));
   }
 }
 
 static void chain_add(int key, int starting_new)
 {
+  side_t *d = &cur;
+
   __disable_irq();
   if (starting_new) {
-    chain_length = 0;
-    chain_restart = 1;
+    d->chain_length = 0;
+    d->chain_restart = 1;
   }
-  if (chain_length < CHAIN_MAX) {
-    chain[chain_length++] = (uint8_t)key;
+  if (d->chain_length < CHAIN_MAX) {
+    d->chain[d->chain_length++] = (uint8_t)key;
   }
-  if (chain_position >= chain_length) {
-    chain_position = 0;
+  if (d->chain_position >= d->chain_length) {
+    d->chain_position = 0;
+  }
+  if (!d->playing) {
+    d->chain_position = 0;
+    d->chain_restart = 0;
+    d->pattern = d->chain[0];
   }
   __enable_irq();
-  if (!playing) {
-    chain_position = 0;
-    chain_restart = 0;
-    pattern = chain[0];
+}
+
+/* Copy and erase work on the current instrument's layer, and its knob moves. */
+static void copy_pattern(int from, int to)
+{
+  for (int i = 0; i < STEPS; i++) {
+    patterns[to][i] = patterns[from][i];
   }
+  show_message(automation_copy_pattern(from, to, instrument) ? 962 : to + 1);
+}
+
+static void erase_pattern(int p)
+{
+  for (int i = 0; i < STEPS; i++) {
+    patterns[p][i] = 0;
+  }
+  automation_clear_pattern(p, instrument);
 }
 
 static void number_key(int key, uint32_t held, int *write_used, int *chain_started)
 {
   if ((held & KEY_SOUND) && (held & KEY_PATTERN)) {
-    return; /* picking an instrument */
+    return; /* switching instrument */
+  }
+  if ((held & KEY_PATTERN) && (held & KEY_WRITE)) {
+    copy_pattern(cur.pattern, key);
+    *write_used = 1;
+    return;
   }
   if (playing && (held & KEY_WRITE)) {
     record_live(key);
@@ -612,8 +835,8 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
     start_voice(key, 1);
     show_message(key + 1);
   } else if (write_mode) {
-    patterns[pattern][key] ^= 1U << sound;
-    if (patterns[pattern][key] & (1U << sound)) {
+    patterns[cur.pattern][key] ^= 1U << sound;
+    if (patterns[cur.pattern][key] & (1U << sound)) {
       trigger(sound);
     }
   } else {
@@ -633,15 +856,15 @@ static void update_leds(uint32_t held)
       levels[i] = LED_LOW;
     }
   } else if (held & KEY_PATTERN) {
-    for (int i = 0; i < chain_length; i++) {
-      levels[chain[i]] = LED_LOW;
+    for (int i = 0; i < cur.chain_length; i++) {
+      levels[cur.chain[i]] = LED_LOW;
     }
-    levels[pattern] = LED_MED;
+    levels[cur.pattern] = LED_MED;
   } else if (held & KEY_SOUND) {
     levels[sound] = LED_LOW;
   } else if (write_mode || playing) {
     for (int i = 0; i < STEPS; i++) {
-      if (patterns[pattern][i] & (1U << sound)) {
+      if (patterns[cur.pattern][i] & (1U << sound)) {
         levels[i] = LED_LOW;
       }
     }
@@ -672,8 +895,6 @@ static void draw_frame(void)
   for (int s = 0; s < SOUNDS; s++) {
     if (new_sounds & (1U << s)) {
       bar_heights[s % 8] = 3;
-      eq_a = 8;
-      eq_b = (uint8_t)(4 + s % 5);
     }
   }
 
@@ -684,23 +905,30 @@ static void draw_frame(void)
   lcd_cell(CELL_PL, playing);
   lcd_cell(CELL_RC, write_mode || write_held);
   lcd_cell(CELL_DK, saving);
+  lcd_cell(CELL_TP, trim_mode || tape_ms > 0);
   lcd_cell(CELL_HH, bpm < 100);
   lcd_cell(CELL_DC, bpm >= 100 && bpm < 130);
   lcd_cell(CELL_TH, bpm >= 130);
 
-  int drums = instrument == INSTRUMENT_DRUMS;
-  lcd_cell(CELL_LH, !drums);
-  lcd_cell(CELL_LB, !drums);
-  lcd_cell(CELL_RH, drums);
-  lcd_cell(CELL_R1, drums);
-  lcd_cell(CELL_R2, drums);
-  lcd_cell(CELL_EB, drums);
-  lcd_cell(CELL_RM, drums);
-  lcd_cell(CELL_W2, drums);
-  lcd_cell(CELL_BR, drums);
+  /* Each side's little guy shows when it's the one being edited, and flashes while waiting. */
+  int guy[STORE_LAYERS];
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    guy[inst] = sides[inst].waiting ? (now & 1) : instrument == inst;
+  }
+  lcd_cell(CELL_LH, guy[INSTRUMENT_TONES]);
+  lcd_cell(CELL_LB, guy[INSTRUMENT_TONES]);
+  lcd_cell(CELL_MA, guy[INSTRUMENT_TONES]);
+  lcd_cell(CELL_RH, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_R1, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_R2, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_EB, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_RM, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_W2, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_BR, guy[INSTRUMENT_DRUMS]);
+  lcd_cell(CELL_BT, guy[INSTRUMENT_DRUMS]);
 
   for (int i = 0; i < STEPS; i++) {
-    int on = patterns[pattern][i] != 0;
+    int on = patterns[cur.pattern][i] != 0;
     if (playing && i == now) {
       on = !on;
     }
@@ -714,25 +942,19 @@ static void draw_frame(void)
       bar_heights[col] = (uint8_t)(h - 1);
     }
   }
+  /* 6dB a segment from -42dBFS, so one voice at full level lights six. */
+  static const int32_t meter_steps[8] = { 261, 519, 1036, 2068, 4125, 7778, 13045, 20675 };
   for (int i = 0; i < 8; i++) {
-    lcd_cell(cell_eq_a[i][0], cell_eq_a[i][1], i < eq_a);
-    lcd_cell(cell_eq_b[i][0], cell_eq_b[i][1], i < eq_b);
-  }
-  if (eq_a > 0) {
-    eq_a--;
-  }
-  if (eq_b > 0) {
-    eq_b--;
+    lcd_cell(cell_eq_a[i][0], cell_eq_a[i][1], peak[INSTRUMENT_TONES] >= meter_steps[i]);
+    lcd_cell(cell_eq_b[i][0], cell_eq_b[i][1], peak[INSTRUMENT_DRUMS] >= meter_steps[i]);
   }
 
   if (playing) {
     lcd_cell(cell_keys[now / 2][0], cell_keys[now / 2][1], 1);
     lcd_cell(CELL_ML, beat & 1);
     lcd_cell(CELL_MR, !(beat & 1));
-    lcd_cell(CELL_MA, now & 2);
     lcd_cell(CELL_W1, now & 1);
     lcd_cell(CELL_SP, new_sounds != 0);
-    lcd_cell(CELL_TP, beat & 1);
   }
   lcd_flush();
 }
@@ -767,7 +989,21 @@ static void record_knob_disarm(void)
   }
 }
 
-static void record_knob(int param, int knob, int holding_write, int *write_used)
+/* Sounds of an instrument with a note sounding now. */
+static uint16_t sounding(int inst)
+{
+  uint16_t sounds = 0;
+
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument == inst && !v->plain && v->sound >= 0 && (v->samples_left > 0 || v->amp > 0)) {
+      sounds |= (uint16_t)(1U << v->sound);
+    }
+  }
+  return sounds;
+}
+
+static void record_knob(int param, int knob, uint16_t sounds, int holding_write, int *write_used)
 {
   int *active_ms = knob_active_ms;
   int fraction, point;
@@ -789,8 +1025,8 @@ static void record_knob(int param, int knob, int holding_write, int *write_used)
 
   __disable_irq();
   point = position(&fraction);
-  uint16_t on_step = patterns[pattern][step];
-  int this_pattern = pattern;
+  uint16_t on_step = patterns[cur.pattern][step];
+  int this_pattern = cur.pattern;
   int step_start = step * AUTO_POINTS_PER_STEP;
   __enable_irq();
 
@@ -803,7 +1039,6 @@ static void record_knob(int param, int knob, int holding_write, int *write_used)
   }
   last_point[param] = point;
 
-  uint16_t sounds = holding_write ? on_step : (uint16_t)(1U << sound);
   int full = 0;
   for (int s = 0; s < SOUNDS; s++) {
     if (sounds & (1U << s)) {
@@ -812,7 +1047,7 @@ static void record_knob(int param, int knob, int holding_write, int *write_used)
       }
       /* Length is read as a note starts, which the cursor has passed by the time the knob is
        * read: set it at this step's start, and on the note sounding now. */
-      if (param == PARAM_LENGTH) {
+      if (param == PARAM_LENGTH && instrument == INSTRUMENT_TONES) {
         full |= automation_write(this_pattern, s, KIND(param, instrument), step_start, value);
         if (on_step & (1U << s)) {
           retime_voice(s, value);
@@ -823,10 +1058,11 @@ static void record_knob(int param, int knob, int holding_write, int *write_used)
   if (holding_write) {
     *write_used = 1;
   }
+  tape_ms = KNOB_ACTIVE_MS;
   if (full) {
     show_message(962);
-  } else if (param == PARAM_LENGTH) {
-    show_message(length_percent(value, instrument));
+  } else if (param == PARAM_LENGTH && instrument == INSTRUMENT_TONES) {
+    show_message(length_percent(value, instrument, sound));
   } else {
     show_message(value < 0 ? -value : value);
   }
@@ -839,11 +1075,22 @@ static struct {
   int start_knob[2], last[2], live[2], rest_ms[2], pending[2];
 } trim = { .key = -1 };
 
+/* Averaged, since relative moves would otherwise follow the noise. */
+static int knob_read_steady(uint32_t knob)
+{
+  int sum = 0;
+
+  for (int i = 0; i < 8; i++) {
+    sum += knob_read(knob);
+  }
+  return sum / 8;
+}
+
 static void trim_begin(int key)
 {
   trim.key = key;
   for (int k = 0; k < 2; k++) {
-    trim.start_knob[k] = trim.last[k] = knob_read(k ? KNOB_RIGHT : KNOB_LEFT);
+    trim.start_knob[k] = trim.last[k] = knob_read_steady(k ? KNOB_RIGHT : KNOB_LEFT);
     trim.live[k] = trim.pending[k] = 0;
     trim.rest_ms[k] = 0;
   }
@@ -867,13 +1114,18 @@ static void trim_poll(void)
   uint32_t lo = kit_group_lo[s], hi = kit_group_hi[s];
 
   for (int k = 0; k < 2; k++) {
-    int value = knob_read(k ? KNOB_RIGHT : KNOB_LEFT);
-    int delta = value - trim.last[k];
-    if (delta > KNOB_NOISE || delta < -KNOB_NOISE) {
-      if (!trim.live[k]) {
+    int value = knob_read_steady(k ? KNOB_RIGHT : KNOB_LEFT);
+    if (!trim.live[k]) {
+      /* Holding a key just to hear it shouldn't trim it: wait for a real turn. */
+      if (value > trim.start_knob[k] + KNOB_MOVED || value < trim.start_knob[k] - KNOB_MOVED) {
         trim.live[k] = 1;
+        trim.last[k] = value;
         release_voice(s); /* the held sound would drown out the audition */
       }
+      continue;
+    }
+    int delta = value - trim.last[k];
+    if (delta > KNOB_NOISE || delta < -KNOB_NOISE) {
       int speed = delta < 0 ? -delta : delta;
       int32_t at = (int32_t)(k ? region_end[s] : region_start[s]) + delta * (1 + speed / TRIM_ACCEL);
       uint32_t point = at < (int32_t)lo ? lo : (at > (int32_t)hi ? hi : (uint32_t)at);
@@ -907,6 +1159,25 @@ static void regions_load(void)
   }
 }
 
+static void bases_store(void)
+{
+  for (int s = 0; s < SOUNDS; s++) {
+    for (int a = 0; a < AUTO_PARAMS; a++) {
+      store.settings[SETTING_B_BASE + AUTO_PARAMS * s + a] = (uint16_t)(int16_t)base_value[s][a];
+    }
+  }
+}
+
+static void bases_load(void)
+{
+  for (int s = 0; s < SOUNDS; s++) {
+    for (int a = 0; a < AUTO_PARAMS; a++) {
+      int16_t value = (int16_t)store.settings[SETTING_B_BASE + AUTO_PARAMS * s + a];
+      base_value[s][a] = (int8_t)(value > 127 ? 127 : (value < -127 ? -127 : value));
+    }
+  }
+}
+
 static void regions_store(void)
 {
   for (int s = 0; s < KIT_SOUNDS; s++) {
@@ -921,12 +1192,19 @@ static void save_changes(void)
 {
   store.settings[SETTING_BPM] = (uint16_t)bpm;
   store.settings[SETTING_SWING] = (uint16_t)swing;
-  store.settings[SETTING_PATTERN] = chain[0];
-  store.settings[SETTING_CHAIN_LENGTH] = (uint16_t)chain_length;
+  store.settings[SETTING_PATTERN] = sides[INSTRUMENT_TONES].chain[0];
   store.settings[SETTING_INSTRUMENT] = (uint16_t)instrument;
   regions_store();
-  for (int i = 0; i < CHAIN_MAX; i++) {
-    store.settings[SETTING_CHAIN + i] = (i < chain_length) ? chain[i] : 0;
+  bases_store();
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    side_t *d = &sides[inst];
+    store.settings[chain_length_setting[inst]] = (uint16_t)d->chain_length;
+    for (int i = 0; i < CHAIN_MAX; i++) {
+      store.settings[chain_setting[inst] + i] = (i < d->chain_length) ? d->chain[i] : 0;
+    }
+  }
+  for (int i = SETTING_CHAIN + CHAIN_MAX; i < SETTING_OLD_CHAIN_END; i++) {
+    store.settings[i] = 0; /* the old, longer chain's tail */
   }
   if (!patstore_changed(&store) && !automation_changed()) {
     return;
@@ -953,9 +1231,8 @@ int main(void)
 {
   uint32_t last_keys = 0;
   int frame_ms = 0, knob_ms = 0;
-  int bpm_used = 0, write_used = 0, chain_started = 0;
+  int bpm_used = 0, write_used = 0, chain_started = 0, was_combo = 0, combo_used = 0;
   int left_start = 0, right_start = 0, left_live = 0, right_live = 0;
-  int picking = 0, pick_start = 0, pick_live = 0, pick_ms = 0;
 
   board_init();
   lcd_init();
@@ -978,17 +1255,31 @@ int main(void)
   if (store.settings[SETTING_SWING] <= SWING_MAX) {
     swing = store.settings[SETTING_SWING];
   }
-  /* A log from before chains has only the selected pattern, which makes a chain of one. */
-  chain[0] = (uint8_t)(store.settings[SETTING_PATTERN] % PATTERNS);
-  if (store.settings[SETTING_CHAIN_LENGTH] >= 1 && store.settings[SETTING_CHAIN_LENGTH] <= CHAIN_MAX) {
-    chain_length = store.settings[SETTING_CHAIN_LENGTH];
-    for (int i = 0; i < chain_length; i++) {
-      chain[i] = (uint8_t)(store.settings[SETTING_CHAIN + i] % PATTERNS);
+  /* A log from before chains has only the selected pattern, which makes a chain of one. One from
+   * before sides had a single chain, which B starts with too. */
+  sides[INSTRUMENT_TONES].chain[0] = (uint8_t)(store.settings[SETTING_PATTERN] % PATTERNS);
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    int from = inst;
+    uint16_t length = store.settings[chain_length_setting[inst]];
+    if (inst == INSTRUMENT_DRUMS && length == 0) {
+      from = INSTRUMENT_TONES;
+      length = store.settings[chain_length_setting[from]];
     }
+    side_t *d = &sides[inst];
+    if (length >= 1 && length <= CHAIN_MAX) {
+      d->chain_length = length;
+      for (int i = 0; i < length; i++) {
+        d->chain[i] = (uint8_t)(store.settings[chain_setting[from] + i] % PATTERNS);
+      }
+    } else {
+      d->chain_length = 1;
+      d->chain[0] = sides[INSTRUMENT_TONES].chain[0];
+    }
+    d->pattern = d->chain[0];
   }
-  pattern = chain[0];
   instrument = store.settings[SETTING_INSTRUMENT] == INSTRUMENT_DRUMS ? INSTRUMENT_DRUMS : INSTRUMENT_TONES;
   regions_load();
+  bases_load();
   /* Saves from before layers had one set of notes, played on whichever instrument was picked. */
   if (legacy && instrument == INSTRUMENT_DRUMS) {
     for (int p = 0; p < PATTERNS; p++) {
@@ -1016,6 +1307,9 @@ int main(void)
       if (released & (1UL << i)) {
         release_voice(i);
         record_live_release(i);
+        for (int a = 0; a < AUTO_PARAMS; a++) {
+          live_on[INSTRUMENT_DRUMS][i][a] = 0;
+        }
       }
       if (pressed & (1UL << i)) {
         number_key(i, keys, &write_used, &chain_started);
@@ -1025,24 +1319,34 @@ int main(void)
     if (pressed & KEY_PATTERN) {
       chain_started = 0;
     }
+    int combo = (keys & KEY_SOUND) && (keys & KEY_PATTERN);
     if (pressed & KEY_PLAY) {
-      if (playing) {
-        playing = 0;
+      if (combo) {
+        combo_used = 1;
+        if (toggle_side(instrument)) {
+          save_changes();
+        }
+      } else if (playing) {
+        stop_all();
         save_changes();
       } else {
-        start();
+        start((1 << STORE_LAYERS) - 1);
       }
     }
     if (pressed & KEY_WRITE) {
-      write_used = 0;
-      if (keys & KEY_PATTERN) {
-        for (int i = 0; i < STEPS; i++) {
-          patterns[pattern][i] = 0;
-        }
-        automation_clear_pattern(pattern, instrument);
-        write_used = 1;
-      }
+      write_used = (keys & KEY_PATTERN) != 0; /* about to copy */
     }
+    if ((pressed & (KEY_SOLO | KEY_WRITE)) && (keys & KEY_SOLO) && (keys & KEY_WRITE)) {
+      erase_pattern(cur.pattern);
+      write_used = 1;
+    }
+    /* Sound + pattern switches instrument when let go, unless it was used to start or stop. */
+    if (combo && !was_combo) {
+      combo_used = 0;
+    } else if (!combo && was_combo && !combo_used) {
+      instrument = !instrument;
+    }
+    was_combo = combo;
     /* Toggle on release, since holding it while playing records instead. */
     if ((released & KEY_WRITE) && !write_used) {
       write_mode = !write_mode;
@@ -1079,37 +1383,15 @@ int main(void)
       show_message(bpm);
     }
 
-    /* Holding sound and pattern, the left knob picks the instrument once it's really turned. */
-    if ((keys & KEY_SOUND) && (keys & KEY_PATTERN)) {
-      if (!picking) {
-        picking = 1;
-        pick_live = 0;
-        pick_start = knob_read(KNOB_LEFT);
-      }
-      if (++pick_ms >= KNOB_MS) {
-        int left = knob_read(KNOB_LEFT);
-        pick_ms = 0;
-        pick_live |= left > pick_start + KNOB_MOVED || left < pick_start - KNOB_MOVED;
-        if (pick_live && left > KNOB_CENTER + INSTRUMENT_HYSTERESIS) {
-          instrument = INSTRUMENT_DRUMS;
-        } else if (pick_live && left < KNOB_CENTER - INSTRUMENT_HYSTERESIS) {
-          instrument = INSTRUMENT_TONES;
-        }
-      }
-    } else {
-      picking = 0;
-    }
-
-    /* On B, holding one number key alone, the knobs trim it. */
-    uint32_t numbers = keys & 0xffffU;
-    int trimming = instrument == INSTRUMENT_DRUMS && numbers && !(numbers & (numbers - 1))
-                   && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_WRITE));
+    /* On B, holding sound alone, the knobs trim the selected sound. */
+    int trimming = instrument == INSTRUMENT_DRUMS && (keys & KEY_SOUND)
+                   && !(keys & (KEY_BPM | KEY_PATTERN | KEY_WRITE));
+    trim_mode = trimming;
     if (!trimming) {
       trim.key = -1;
     } else {
-      int key = __builtin_ctz(numbers);
-      if (trim.key != key) {
-        trim_begin(key);
+      if (trim.key != sound) {
+        trim_begin(sound);
       }
       static int trim_ms;
       if (++trim_ms >= KNOB_MS) {
@@ -1118,15 +1400,76 @@ int main(void)
       }
     }
 
-    if (playing && !trimming && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN))
+    /* On B, holding sample keys, the knobs play onto those sounds once really turned, and record
+     * too with write held while playing. */
+    uint32_t numbers = keys & 0xffffU;
+    int tweaking = instrument == INSTRUMENT_DRUMS && numbers && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN));
+    int tweak_records = tweaking && playing && (keys & KEY_WRITE);
+    static int tweak_start[AUTO_PARAMS], tweak_live[AUTO_PARAMS];
+    static uint16_t tweak_cleared[AUTO_PARAMS]; /* sounds whose lane this hold has cleared */
+    static int tweak_was, tweak_ms, bases_changed;
+    if (tweaking) {
+      if (!tweak_was) {
+        for (int k = 0; k < AUTO_PARAMS; k++) {
+          tweak_start[k] = knob_read(k ? KNOB_RIGHT : KNOB_LEFT);
+          tweak_live[k] = 0;
+          tweak_cleared[k] = 0;
+        }
+      }
+      if (++tweak_ms >= KNOB_MS) {
+        tweak_ms = 0;
+        for (int k = 0; k < AUTO_PARAMS; k++) {
+          int value = knob_read(k ? KNOB_RIGHT : KNOB_LEFT);
+          tweak_live[k] |= value > tweak_start[k] + KNOB_MOVED || value < tweak_start[k] - KNOB_MOVED;
+          if (!tweak_live[k]) {
+            continue;
+          }
+          int deviation = knob_to_deviation(value);
+          for (int n = 0; n < SOUNDS; n++) {
+            if (!(numbers & (1U << n))) {
+              continue;
+            }
+            if (playing) {
+              live_value[INSTRUMENT_DRUMS][n][k] = (int8_t)deviation;
+              live_on[INSTRUMENT_DRUMS][n][k] = 1;
+            } else {
+              if (!(tweak_cleared[k] & (1U << n))) {
+                tweak_cleared[k] |= (uint16_t)(1U << n); /* once per hold, as its turn begins */
+                automation_clear_lane(cur.pattern, n, KIND(k, INSTRUMENT_DRUMS));
+                bases_changed = 1;
+              }
+              if (base_value[n][k] != deviation) {
+                base_value[n][k] = (int8_t)deviation;
+                bases_changed = 1;
+              }
+            }
+          }
+          if (tweak_records) {
+            record_knob(k, value, (uint16_t)numbers, 1, &write_used);
+          } else {
+            show_message(deviation < 0 ? -deviation : deviation);
+          }
+        }
+      }
+    }
+    /* Stopped, the sounds' own values save once the keys are let go. */
+    if (bases_changed && !tweaking && !playing) {
+      bases_changed = 0;
+      save_changes();
+    }
+    tweak_was = tweaking;
+
+    if (playing && !trimming && !tweaking && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN))
         && (write_mode || (keys & KEY_WRITE))) {
       static int record_ms;
       if (++record_ms >= KNOB_MS) {
+        int holding = (keys & KEY_WRITE) != 0;
+        uint16_t sounds = holding ? sounding(instrument) : (uint16_t)(1U << sound);
         record_ms = 0;
-        record_knob(0, knob_read(KNOB_LEFT), (keys & KEY_WRITE) != 0, &write_used);
-        record_knob(1, knob_read(KNOB_RIGHT), (keys & KEY_WRITE) != 0, &write_used);
+        record_knob(0, knob_read(KNOB_LEFT), sounds, holding, &write_used);
+        record_knob(1, knob_read(KNOB_RIGHT), sounds, holding, &write_used);
       }
-    } else {
+    } else if (!tweak_records) {
       record_knob_disarm();
     }
 
@@ -1134,6 +1477,9 @@ int main(void)
     audio_poll_plug();
     if (message_ms > 0) {
       message_ms--;
+    }
+    if (tape_ms > 0) {
+      tape_ms--;
     }
     if (++frame_ms >= FRAME_MS) {
       frame_ms = 0;

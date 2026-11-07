@@ -2,7 +2,8 @@
 #include "lcdmap.h"
 
 #define LF_CRYSTAL_TIMEOUT_MS 3000
-#define KEY_DEBOUNCE_MS 3
+#define KEY_PRESS_MS 3 /* a key must read down this long to count as pressed */
+#define KEY_RELEASE_MS 30 /* and up this long to count as released: held domes can drop out briefly */
 
 /* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs.
  * Pulse lengths set brightness, close to the stock firmware's 3/16/42us. */
@@ -162,22 +163,21 @@ void keys_init(void)
   }
 }
 
+/* Each key changes state once it has read the other way for long enough. Called once a ms. */
 uint32_t keys_read(void)
 {
-  static uint32_t stable, last;
-  static int count;
-  uint32_t raw = 0;
+  static uint32_t stable;
+  static uint8_t count[23];
 
   for (int i = 0; i < 23; i++) {
-    if (!pin_read(keys[i])) {
-      raw |= 1UL << i;
+    uint32_t bit = 1UL << i;
+    int down = !pin_read(keys[i]);
+    if (down == ((stable & bit) != 0)) {
+      count[i] = 0;
+    } else if (++count[i] >= (down ? KEY_PRESS_MS : KEY_RELEASE_MS)) {
+      stable ^= bit;
+      count[i] = 0;
     }
-  }
-  if (raw != last) {
-    last = raw;
-    count = 0;
-  } else if (count < KEY_DEBOUNCE_MS && ++count == KEY_DEBOUNCE_MS) {
-    stable = raw;
   }
   return stable;
 }

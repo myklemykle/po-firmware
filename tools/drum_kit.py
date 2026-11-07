@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/drum_kit.h: groove's sample player kit.
 
-Keys 1-4 are four zones of samples/fewtel.wav, sharing one copy of it; the rest are synthesized
-placeholder drums. 8-bit signed PCM at half the audio rate (23437.5 Hz), each normalized and
+Keys 1-4 are zones of samples/fewtel.wav and 5-12 of the "if you'd like to make a call" sentence,
+each recording stored once; 13-16 are synthesized placeholder drums. 8-bit signed PCM at half the audio rate (23437.5 Hz), each normalized and
 faded out at the end; playback fades in and out wherever a sound is trimmed to start or stop. Deterministic, so the header only changes when this or the recording does.
 """
 import math
@@ -204,11 +204,17 @@ def resample(x, rate):
     return out
 
 
-# fewtel.wav, 8kHz, cut at its quietest zero crossings between phrases (source samples). The
-# zones are windows onto one continuous copy, so trimming can reach into the neighbours.
-FEWTEL_PATH = os.path.join(os.path.dirname(__file__), "..", "samples", "fewtel.wav")
-FEWTEL_CUTS = [2421, 5497, 7534]
-FEWTEL_KEYS = 4
+# Recordings cut into zones on consecutive keys, at their quietest zero crossings between words
+# (in source samples). The zones are windows onto one continuous copy, so trimming can reach into
+# the neighbours. The call recording is the whole sentence; "please hang up and try again.wav" is
+# the same audio as its second half, so it isn't stored twice.
+SAMPLES = os.path.join(os.path.dirname(__file__), "..", "samples")
+RECORDINGS = [
+    # file, first key (from 0), cuts: one fewer than its zones
+    ("fewtel.wav", 0, [2421, 5497, 7534]),
+    # if you'd / like / to make / a call / please / hang up / and try / again
+    ("if youd like to make a call.wav", 4, [14057, 25301, 41664, 67208, 77649, 95716, 116884]),
+]
 
 
 def finish(x):
@@ -223,27 +229,26 @@ def finish(x):
 
 def main():
     data = []
-    starts, ends, group_lo, group_hi = [], [], [], []
 
-    x, rate = load_wav(FEWTEL_PATH)
-    whole = finish(resample(x, rate))
-    edges = [0] + [round(c * RATE / rate) for c in FEWTEL_CUTS] + [len(whole)]
-    data.extend(whole)
-    for k in range(FEWTEL_KEYS):
-        starts.append(edges[k])
-        ends.append(edges[k + 1])
-        group_lo.append(0)
-        group_hi.append(len(whole))
-    names = ["fewtel %d" % (k + 1) for k in range(FEWTEL_KEYS)]
+    names = [None] * len(SOUNDS)
+    starts, ends, group_lo, group_hi = ([0] * len(SOUNDS) for _ in range(4))
+    for path, first, cuts in RECORDINGS:
+        x, rate = load_wav(os.path.join(SAMPLES, path))
+        lo = len(data)
+        data.extend(finish(resample(x, rate)))
+        edges = [lo] + [lo + round(c * RATE / rate) for c in cuts] + [len(data)]
+        for z in range(len(cuts) + 1):
+            k = first + z
+            starts[k], ends[k], group_lo[k], group_hi[k] = edges[z], edges[z + 1], lo, len(data)
+            names[k] = "%s %d" % (os.path.splitext(path)[0], z + 1)
 
-    for name, make in SOUNDS[FEWTEL_KEYS:]:
+    for k, (name, make) in enumerate(SOUNDS):
+        if names[k] is not None:
+            continue
         lo = len(data)
         data.extend(finish(make()))
-        starts.append(lo)
-        ends.append(len(data))
-        group_lo.append(lo)
-        group_hi.append(len(data))
-        names.append(name)
+        starts[k], ends[k], group_lo[k], group_hi[k] = lo, len(data), lo, len(data)
+        names[k] = name
 
     def array(kind, name, values, per_line=16):
         out = ["static const %s %s[KIT_SOUNDS] = {" % (kind, name)]

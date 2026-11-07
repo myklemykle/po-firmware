@@ -25,8 +25,15 @@ int automation_value(int pattern, int sound, int kind, int point, int fraction);
 /* Record a point. Returns 0, or -1 if every lane is taken. */
 int automation_write(int pattern, int sound, int kind, int point, int value);
 
+/* Free one lane: a sound's recorded moves of one kind in one pattern. */
+void automation_clear_lane(int pattern, int sound, int kind);
+
 /* Free a pattern's lanes for one instrument. */
 void automation_clear_pattern(int pattern, int instrument);
+
+/* Replace one pattern's lanes for an instrument with another's. Returns -1 if lanes ran out,
+ * leaving whatever was copied. */
+int automation_copy_pattern(int from, int to, int instrument);
 
 /* Move every lane recorded for instrument 0 to another, for saves from before instruments. */
 void automation_move_to_instrument(int instrument);

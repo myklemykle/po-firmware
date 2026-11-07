@@ -7,7 +7,7 @@
 #define STORE_LAYERS 2 /* the program decides what these mean, such as one per instrument */
 #define STORE_PATTERNS 16
 #define STORE_STEPS 16
-#define STORE_SETTINGS 100 /* the program decides what these mean; up to 256 */
+#define STORE_SETTINGS 149 /* the program decides what these mean; up to 256 */
 
 typedef struct {
   uint16_t patterns[STORE_LAYERS][STORE_PATTERNS][STORE_STEPS];
