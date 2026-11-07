@@ -335,6 +335,22 @@ void PendSV_Handler(void)
   }
 }
 
+void audio_sleep(void)
+{
+  codec_write(0x0f, 0xf2); /* muted, to soften the drop */
+  NVIC_DisableIRQ(USART1_TX_IRQn);
+  pin_low(codec_reset);
+}
+
+void audio_wake(void)
+{
+  clock_init();
+  codec_init();
+  plugged = pin_read(line_out_sense);
+  codec_set_output();
+  NVIC_EnableIRQ(USART1_TX_IRQn);
+}
+
 void audio_init(void)
 {
   pin_high(line_out_sense);

@@ -96,6 +96,17 @@ void led_scan_start(void)
   TIMER1->CMD = TIMER_CMD_START;
 }
 
+void led_scan_stop(void)
+{
+  NVIC_DisableIRQ(TIMER1_IRQn);
+  TIMER1->CMD = TIMER_CMD_STOP;
+  TIMER1->IFC = TIMER_IFC_OF;
+  for (int i = 0; i < 4; i++) {
+    pin_low(led_rows[i]);
+    pin_high(led_cols[i]);
+  }
+}
+
 /* Interrupts can delay this past the new period, and the counter would then run all the way
  * around, leaving the row stuck for over a millisecond. Expire it instead. */
 static void led_timer_next(uint32_t us)
@@ -161,6 +172,18 @@ void keys_init(void)
     pin_high(keys[i]); /* with INPUTPULL, a high output register selects pull-up */
     pin_mode(keys[i], MODE_INPUT_PULL);
   }
+}
+
+uint32_t keys_raw(void)
+{
+  uint32_t raw = 0;
+
+  for (int i = 0; i < 23; i++) {
+    if (!pin_read(keys[i])) {
+      raw |= 1UL << i;
+    }
+  }
+  return raw;
 }
 
 /* Each key changes state once it has read the other way for long enough. Called once a ms. */
@@ -252,6 +275,13 @@ void lcd_digits(int value)
       lcd_cell(digit_map[d][s].com, digit_map[d][s].seg, digit_font[digits[d]] & (1 << s));
     }
   }
+}
+
+/* The leading 1 is the hour's tens; the three digits are its units and the minutes. */
+void lcd_time(int hours, int minutes)
+{
+  lcd_digits((hours % 10) * 100 + minutes);
+  lcd_cell(0, 4, hours >= 10); /* 1X, the leading 1 */
 }
 
 void lcd_flush(void)

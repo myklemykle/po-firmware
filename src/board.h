@@ -37,6 +37,7 @@ void led_off(int led);
 enum { LED_OFF, LED_LOW, LED_MED, LED_HIGH };
 extern volatile uint8_t led_level[16];
 void led_scan_start(void);
+void led_scan_stop(void); /* and every LED off, as before sleeping */
 
 /* Keys, as bits: 0-15 are the numbered keys. */
 #define KEY_SOUND (1UL << 16)
@@ -48,9 +49,11 @@ void led_scan_start(void);
 #define KEY_WRITE (1UL << 22)
 void keys_init(void);
 uint32_t keys_read(void); /* debounced; call about once per ms */
+uint32_t keys_raw(void); /* undebounced, for a quick look while asleep */
 
 void lcd_init(void);
 void lcd_show(int value); /* clear the screen and show 000-999 */
+void lcd_time(int hours, int minutes); /* the digits as a 12-hour clock: 1-12, then minutes */
 /* Or build up a frame: cells are COM, SEG pairs from po24_lcd.h. */
 void lcd_clear(void);
 void lcd_cell(int com, int seg, int on);

@@ -48,6 +48,10 @@
  *                        and down from it. These save when the keys are let go
  *
  * The tape deck on the LCD shows while trimming, and while knob moves are being recorded.
+ *
+ * Stopped and untouched for SLEEP_MS, it saves and sleeps: LEDs and codec off, the CPU in deep
+ * sleep, and the LCD showing only the time, which starts from when the firmware was built. Any
+ * key wakes it, without doing anything else.
  *   erasing and copying  take that instrument's recorded knob moves along
  *
  * Played sounds ring for as long as their key is held. A sound recorded live keeps that length.
@@ -83,6 +87,9 @@
 #define BPM_MAX 240
 
 #define FRAME_MS 33
+#define SLEEP_MS 120000 /* stopped and untouched this long: 2 minutes */
+#define SLEEP_POLL_TICKS (LF_HZ / 32) /* asleep, wake this often to look at the keys */
+#define WAKE_RELEASE_MS 50 /* after waking, the waking key must be up this long */
 #define SAVE_MIN_MV 2100 /* flash needs 1.98V and draws up to 74mA, so leave some margin */
 #define SAVE_FADE_MS 150 /* longer than any tone still ringing at stop */
 #define SAVE_SHOW_MS 300 /* the write is far quicker than the LCD could show */
@@ -539,8 +546,10 @@ static int next_chain_position(const side_t *d)
 
 void RTC_IRQHandler(void)
 {
-  RTC->IFC = RTC_IFC_COMP0;
-  if (!playing) {
+  uint32_t flags = RTC->IF;
+
+  RTC->IFC = flags & (RTC_IF_COMP0 | RTC_IF_COMP1); /* COMP1 only wakes the CPU from sleep */
+  if (!(flags & RTC_IF_COMP0) || !playing) {
     return;
   }
   /* Audio renders above this level, so it must never see the new step with the old position. */
@@ -697,6 +706,39 @@ static int knob_read(uint32_t knob)
     (void)ADC0->SINGLEDATA;
   }
   return (int)ADC0->SINGLEDATA;
+}
+
+/* The time of day, kept from the RTC's ticks; it starts at the firmware's build time. */
+static uint32_t clock_seconds, clock_ticks, clock_last_cnt;
+
+static void clock_init_from_build(void)
+{
+  const char *t = __TIME__; /* "hh:mm:ss" */
+  clock_seconds = (uint32_t)(((t[0] - '0') * 10 + t[1] - '0') * 3600 + ((t[3] - '0') * 10 + t[4] - '0') * 60
+                             + (t[6] - '0') * 10 + t[7] - '0');
+  clock_last_cnt = RTC->CNT;
+}
+
+/* Often enough that the 24-bit counter, 512s around, never wraps between calls. */
+static void clock_update(void)
+{
+  uint32_t now = RTC->CNT;
+
+  clock_ticks += (now - clock_last_cnt) & _RTC_CNT_MASK;
+  clock_last_cnt = now;
+  clock_seconds = (clock_seconds + clock_ticks / LF_HZ) % 86400U;
+  clock_ticks %= LF_HZ;
+}
+
+static void show_time(void)
+{
+  int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
+
+  lcd_clear();
+  lcd_time(hours ? hours : 12, minutes % 60);
+  lcd_cell(CELL_AM, hours24 < 12);
+  lcd_cell(CELL_PM, hours24 >= 12);
+  lcd_flush();
 }
 
 static void show_message(int value)
@@ -1227,6 +1269,55 @@ static void save_changes(void)
   saving = 0;
 }
 
+static void voices_silence(void)
+{
+  __disable_irq();
+  for (int i = 0; i < VOICES; i++) {
+    voices[i].samples_left = 0;
+    voices[i].amp = 0;
+    voices[i].held = 0;
+  }
+  __enable_irq();
+}
+
+/* Deep sleep until a key goes down, then wake everything and wait for it to come back up. */
+static void sleep_until_key(void)
+{
+  save_changes();
+  voices_silence();
+  led_scan_stop();
+  audio_sleep();
+
+  int shown = -1;
+  RTC->IFC = RTC_IFC_COMP1;
+  RTC->IEN |= RTC_IEN_COMP1;
+  SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
+  while (!keys_raw()) {
+    clock_update();
+    if ((int)(clock_seconds / 60) != shown) {
+      shown = (int)(clock_seconds / 60);
+      show_time();
+    }
+    while (RTC->SYNCBUSY & RTC_SYNCBUSY_COMP1) {
+    }
+    RTC->COMP1 = (RTC->CNT + SLEEP_POLL_TICKS) & _RTC_CNT_MASK;
+    __WFI();
+  }
+  SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
+  RTC->IEN &= ~RTC_IEN_COMP1;
+
+  audio_wake();
+  led_scan_start();
+  for (int up_ms = 0; up_ms < WAKE_RELEASE_MS; up_ms++) {
+    if (keys_read()) {
+      up_ms = -1;
+    }
+    clock_update();
+    delay_us(1000);
+  }
+  draw_frame();
+}
+
 int main(void)
 {
   uint32_t last_keys = 0;
@@ -1294,11 +1385,21 @@ int main(void)
   supply_mv = supply_read_mv();
   set_bpm(bpm);
   rtc_init();
+  clock_init_from_build();
   led_scan_start();
   trigger(0);
 
   for (;;) {
     uint32_t keys = keys_read();
+    clock_update();
+    static int idle_ms;
+    if (keys || playing) {
+      idle_ms = 0;
+    } else if (++idle_ms >= SLEEP_MS) {
+      sleep_until_key();
+      idle_ms = 0;
+      continue;
+    }
     uint32_t pressed = keys & ~last_keys;
     uint32_t released = last_keys & ~keys;
     last_keys = keys;

@@ -8,6 +8,12 @@
 #define SAMPLE_RATE 46875
 
 void audio_init(void);
+
+/* Before deep sleep: silence, hold the codec in reset, which also turns off its regulator. */
+void audio_sleep(void);
+
+/* After deep sleep, which stops the crystal: restart it and the codec, then audio resumes. */
+void audio_wake(void);
 void audio_set_volume(int step); /* 0-15, TE's steps 1-16 */
 int audio_volume(void);
 void audio_poll_plug(void); /* follows the line-out jack; call about once per ms */
