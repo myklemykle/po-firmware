@@ -234,12 +234,15 @@ void lcd_init(void)
   while (LCD->SYNCBUSY) {
   }
   LCD->CTRL &= ~LCD_CTRL_EN;
+  /* At 1/3 bias an off segment still sees a third of the drive, so too much voltage shows the
+   * off segments faintly. The lowest boost with contrast 27 of 31 hides them and keeps the on
+   * segments solid, matching stock POs by eye. */
   LCD->DISPCTRL = (LCD->DISPCTRL & ~(_LCD_DISPCTRL_MUX_MASK | _LCD_DISPCTRL_BIAS_MASK
                                      | _LCD_DISPCTRL_WAVE_MASK | _LCD_DISPCTRL_VLCDSEL_MASK
-                                     | _LCD_DISPCTRL_VBLEV_MASK))
+                                     | _LCD_DISPCTRL_VBLEV_MASK | _LCD_DISPCTRL_CONLEV_MASK))
                   | LCD_DISPCTRL_MUX_QUADRUPLEX | LCD_DISPCTRL_BIAS_ONETHIRD
                   | LCD_DISPCTRL_WAVE_LOWPOWER | LCD_DISPCTRL_VLCDSEL_VEXTBOOST
-                  | LCD_DISPCTRL_VBLEV_LEVEL3;
+                  | LCD_DISPCTRL_VBLEV_LEVEL0 | (27UL << _LCD_DISPCTRL_CONLEV_SHIFT);
   CMU->LCDCTRL |= CMU_LCDCTRL_VBOOSTEN;
   LCD->SEGEN = _LCD_SEGEN_SEGEN_MASK;
   while (LCD->SYNCBUSY) {
