@@ -48,6 +48,7 @@
  *                        and down from it. These save when the keys are let go
  *
  * The tape deck on the LCD shows while trimming, and while knob moves are being recorded.
+ * On B, the grid scrolls WELCOME TO FUTEL! a column a step.
  *
  * Stopped and untouched for SLEEP_MS, it saves and sleeps: LEDs and codec off, the CPU in deep
  * sleep, and the LCD showing only the time, which starts from when the firmware was built. Any
@@ -72,6 +73,7 @@
 #include "automation.h"
 #include "drum_kit.h"
 #include "filter_table.h"
+#include "font_table.h"
 #include "patstore.h"
 #include "pitch_table.h"
 #include "po24_lcd.h"
@@ -130,6 +132,7 @@ static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
  * its recording plus 1, so 0 means untrimmed. A's chain kept the old chain's place, which used
  * to run to 63 entries, so B's went after the trims. */
 enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN, SETTING_CHAIN_LENGTH, SETTING_CHAIN };
+#define SETTING_KIT_ID 20 /* the kit the trims were made on */
 #define SETTING_OLD_CHAIN_END 67
 #define SETTING_INSTRUMENT 67
 #define SETTING_TRIM 68
@@ -143,13 +146,12 @@ static uint8_t sound;
 
 enum { INSTRUMENT_TONES, INSTRUMENT_DRUMS };
 static volatile int instrument;
-#define KIT_STEP 32768U /* the kit is at half the audio rate: half a sample per output sample, Q16 */
-#define KIT_RATE (SAMPLE_RATE / 2)
+#define HIFI_RATE (SAMPLE_RATE / 2) /* the kit's best rate, which trim speeds are tuned for */
 
-/* Where each drum plays from and to, in kit_data. */
+/* Where each drum plays from and to, in kit_data, in its own sounds' rate (kit_rate). */
 static uint32_t region_start[KIT_SOUNDS], region_end[KIT_SOUNDS];
-#define REGION_MIN (KIT_RATE / 100) /* 10ms */
-#define AUDITION_SAMPLES (KIT_RATE * 6 / 10) /* 600ms */
+#define REGION_MIN(s) (kit_rate[s] / 100U) /* 10ms */
+#define AUDITION_SAMPLES(s) (kit_rate[s] * 6U / 10U) /* 600ms */
 #define TRIM_ACCEL 16 /* knob counts per reading that double a trim's speed */
 #define AUDITION_REST_MS 150 /* a knob this still has stopped moving */
 
@@ -270,7 +272,7 @@ static void animate_voice(voice_t *v, int snap)
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
   uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->sample_step = (KIT_STEP * ratio) >> 16;
+    v->sample_step = (kit_step[v->sound] * ratio) >> 16;
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
@@ -921,8 +923,68 @@ static void update_leds(uint32_t held)
   }
 }
 
-/* Make the LCD dance. Top two grid rows show the pattern with an inverted playhead; the bottom
- * two bounce when sounds fire, as do the EQ bars. Characters swap on the beat. */
+/* On B the grid is a ticker tape, scrolling this a column a step. */
+#define TICKER_TEXT "WELCOME TO FUTEL!"
+#define TICKER_GAP 8 /* blank columns between repeats, so it scrolls fully off before coming back */
+#define TICKER_MAX (sizeof(TICKER_TEXT) * 4 + TICKER_GAP)
+static uint8_t ticker[TICKER_MAX]; /* each column's pixels, bit r for row r from the top */
+static int ticker_length, ticker_column;
+
+/* Glyphs as narrow as they're drawn, a blank column after each; a space is two blank columns. */
+static void ticker_init(void)
+{
+  for (const char *c = TICKER_TEXT; *c; c++) {
+    uint16_t glyph = (*c >= FONT_FIRST && *c <= FONT_LAST) ? font_3x4[*c - FONT_FIRST] : 0;
+    uint8_t columns[3];
+    int first = 3, last = -1;
+    for (int col = 0; col < 3; col++) {
+      columns[col] = 0;
+      for (int r = 0; r < 4; r++) {
+        columns[col] |= (uint8_t)(((glyph >> (11 - 3 * r - col)) & 1) << r);
+      }
+      if (columns[col]) {
+        first = first < col ? first : col;
+        last = col;
+      }
+    }
+    if (last < 0) {
+      first = last = 0; /* a space: one blank column, then the gap */
+    }
+    for (int col = first; col <= last; col++) {
+      ticker[ticker_length++] = columns[col];
+    }
+    ticker[ticker_length++] = 0;
+  }
+  ticker_length += TICKER_GAP - 1;
+}
+
+/* A column per step: in time with B while it plays, or at the tempo while it doesn't. */
+static void ticker_draw(int now)
+{
+  static int last_step = -1, ms;
+
+  if (sides[INSTRUMENT_DRUMS].playing) {
+    if (now != last_step) {
+      ticker_column++;
+    }
+    ms = 0;
+  } else if ((ms += FRAME_MS) >= 15000 / bpm) {
+    ms -= 15000 / bpm;
+    ticker_column++;
+  }
+  last_step = now;
+  ticker_column %= ticker_length;
+  for (int col = 0; col < 8; col++) {
+    uint8_t pixels = ticker[(ticker_column + col) % ticker_length];
+    for (int r = 0; r < 4; r++) {
+      lcd_cell(cell_grid[8 * r + col][0], cell_grid[8 * r + col][1], (pixels >> r) & 1);
+    }
+  }
+}
+
+/* Make the LCD dance. On A, the top two grid rows show the pattern with an inverted playhead and
+ * the bottom two bounce when sounds fire; on B the grid is the ticker. The EQ bars bounce too,
+ * and characters swap on the beat. */
 static void draw_frame(void)
 {
   int now = step;
@@ -969,7 +1031,7 @@ static void draw_frame(void)
   lcd_cell(CELL_BR, guy[INSTRUMENT_DRUMS]);
   lcd_cell(CELL_BT, guy[INSTRUMENT_DRUMS]);
 
-  for (int i = 0; i < STEPS; i++) {
+  for (int i = 0; i < STEPS && instrument == INSTRUMENT_TONES; i++) {
     int on = patterns[cur.pattern][i] != 0;
     if (playing && i == now) {
       on = !on;
@@ -978,11 +1040,16 @@ static void draw_frame(void)
   }
   for (int col = 0; col < 8; col++) {
     int h = bar_heights[col];
-    lcd_cell(cell_grid[24 + col][0], cell_grid[24 + col][1], h > 0);
-    lcd_cell(cell_grid[16 + col][0], cell_grid[16 + col][1], h > 1);
+    if (instrument == INSTRUMENT_TONES) {
+      lcd_cell(cell_grid[24 + col][0], cell_grid[24 + col][1], h > 0);
+      lcd_cell(cell_grid[16 + col][0], cell_grid[16 + col][1], h > 1);
+    }
     if (h > 0) {
       bar_heights[col] = (uint8_t)(h - 1);
     }
+  }
+  if (instrument == INSTRUMENT_DRUMS) {
+    ticker_draw(now);
   }
   /* 6dB a segment from -42dBFS, so one voice at full level lights six. */
   static const int32_t meter_steps[8] = { 261, 519, 1036, 2068, 4125, 7778, 13045, 20675 };
@@ -1142,10 +1209,10 @@ static void trim_audition(int s, int knob)
 {
   uint32_t from = region_start[s], to = region_end[s];
 
-  if (knob == 0 && to - from > AUDITION_SAMPLES) {
-    to = from + AUDITION_SAMPLES;
-  } else if (knob == 1 && to - from > AUDITION_SAMPLES) {
-    from = to - AUDITION_SAMPLES;
+  if (knob == 0 && to - from > AUDITION_SAMPLES(s)) {
+    to = from + AUDITION_SAMPLES(s);
+  } else if (knob == 1 && to - from > AUDITION_SAMPLES(s)) {
+    from = to - AUDITION_SAMPLES(s);
   }
   start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to);
 }
@@ -1169,17 +1236,20 @@ static void trim_poll(void)
     int delta = value - trim.last[k];
     if (delta > KNOB_NOISE || delta < -KNOB_NOISE) {
       int speed = delta < 0 ? -delta : delta;
-      int32_t at = (int32_t)(k ? region_end[s] : region_start[s]) + delta * (1 + speed / TRIM_ACCEL);
+      /* The same knob turn moves the same time whatever the sound's rate, by at least a sample. */
+      int32_t move = delta * (1 + speed / TRIM_ACCEL) * (int32_t)kit_rate[s] / HIFI_RATE;
+      move = move ? move : (delta < 0 ? -1 : 1);
+      int32_t at = (int32_t)(k ? region_end[s] : region_start[s]) + move;
       uint32_t point = at < (int32_t)lo ? lo : (at > (int32_t)hi ? hi : (uint32_t)at);
       trim.last[k] = value;
       trim.rest_ms[k] = KNOB_MS;
       trim.pending[k] = 1;
       if (k == 0) {
-        region_start[s] = point + REGION_MIN > region_end[s] ? region_end[s] - REGION_MIN : point;
+        region_start[s] = point + REGION_MIN(s) > region_end[s] ? region_end[s] - REGION_MIN(s) : point;
       } else {
-        region_end[s] = point < region_start[s] + REGION_MIN ? region_start[s] + REGION_MIN : point;
+        region_end[s] = point < region_start[s] + REGION_MIN(s) ? region_start[s] + REGION_MIN(s) : point;
       }
-      show_message((int)(((k ? region_end[s] : region_start[s]) - lo) * 100 / KIT_RATE));
+      show_message((int)(((k ? region_end[s] : region_start[s]) - lo) * 100 / kit_rate[s]));
     } else if (trim.pending[k] && (trim.rest_ms[k] += KNOB_MS) >= AUDITION_REST_MS) {
       trim.pending[k] = 0;
       trim_audition(s, k);
@@ -1187,16 +1257,35 @@ static void trim_poll(void)
   }
 }
 
+/* Trims save as 16-bit offsets into their group, coarser for a group too long for that. */
+static int trim_shift(int s)
+{
+  int shift = 0;
+
+  while (((kit_group_hi[s] - kit_group_lo[s]) >> shift) >= 0xffffU) {
+    shift++;
+  }
+  return shift;
+}
+
+/* Trims made on a different kit point at the wrong audio, so they're dropped. */
 static void regions_load(void)
 {
+  int same_kit = store.settings[SETTING_KIT_ID] == KIT_ID;
+
   for (int s = 0; s < KIT_SOUNDS; s++) {
     uint32_t lo = kit_group_lo[s], hi = kit_group_hi[s];
     uint32_t start = store.settings[SETTING_TRIM + 2 * s], end = store.settings[SETTING_TRIM + 2 * s + 1];
     region_start[s] = kit_start[s];
     region_end[s] = kit_end[s];
-    if (start && end && lo + start - 1 + REGION_MIN <= lo + end - 1 && lo + end - 1 <= hi) {
-      region_start[s] = lo + start - 1;
-      region_end[s] = lo + end - 1;
+    if (!same_kit || !start || !end) {
+      continue;
+    }
+    start = lo + ((start - 1) << trim_shift(s));
+    end = lo + ((end - 1) << trim_shift(s));
+    if (start + REGION_MIN(s) <= end && end <= hi) {
+      region_start[s] = start;
+      region_end[s] = end;
     }
   }
 }
@@ -1224,9 +1313,11 @@ static void regions_store(void)
 {
   for (int s = 0; s < KIT_SOUNDS; s++) {
     int trimmed = region_start[s] != kit_start[s] || region_end[s] != kit_end[s];
-    store.settings[SETTING_TRIM + 2 * s] = trimmed ? (uint16_t)(region_start[s] - kit_group_lo[s] + 1) : 0;
-    store.settings[SETTING_TRIM + 2 * s + 1] = trimmed ? (uint16_t)(region_end[s] - kit_group_lo[s] + 1) : 0;
+    int shift = trim_shift(s);
+    store.settings[SETTING_TRIM + 2 * s] = trimmed ? (uint16_t)(((region_start[s] - kit_group_lo[s]) >> shift) + 1) : 0;
+    store.settings[SETTING_TRIM + 2 * s + 1] = trimmed ? (uint16_t)(((region_end[s] - kit_group_lo[s]) >> shift) + 1) : 0;
   }
+  store.settings[SETTING_KIT_ID] = KIT_ID;
 }
 
 /* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
@@ -1245,7 +1336,7 @@ static void save_changes(void)
       store.settings[chain_setting[inst] + i] = (i < d->chain_length) ? d->chain[i] : 0;
     }
   }
-  for (int i = SETTING_CHAIN + CHAIN_MAX; i < SETTING_OLD_CHAIN_END; i++) {
+  for (int i = SETTING_KIT_ID + 1; i < SETTING_OLD_CHAIN_END; i++) {
     store.settings[i] = 0; /* the old, longer chain's tail */
   }
   if (!patstore_changed(&store) && !automation_changed()) {
@@ -1385,6 +1476,7 @@ int main(void)
   supply_mv = supply_read_mv();
   set_bpm(bpm);
   rtc_init();
+  ticker_init();
   clock_init_from_build();
   led_scan_start();
   trigger(0);
