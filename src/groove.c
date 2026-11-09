@@ -50,6 +50,10 @@
  * The tape deck on the LCD shows while trimming, and while knob moves are being recorded.
  * On B, the grid scrolls WELCOME TO FUTEL! a column a step.
  *
+ * Sound + pattern + left knob mixes A against B: in the middle both are at full level, left of
+ * it fades B out and right of it fades A out. The LCD shows the faded side's level, 0-100, and
+ * the VU meters show both sides' levels while the knob is mixing.
+ *
  * Stopped and untouched for SLEEP_MS, it saves and sleeps: LEDs and codec off, the CPU in deep
  * sleep, and the LCD showing only the time, which starts from when the firmware was built. Any
  * key wakes it, without doing anything else.
@@ -133,6 +137,7 @@ static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
  * to run to 63 entries, so B's went after the trims. */
 enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN, SETTING_CHAIN_LENGTH, SETTING_CHAIN };
 #define SETTING_KIT_ID 20 /* the kit the trims were made on */
+#define SETTING_MIX 21 /* A against B, as int16: below 0 turns B down, above 0 turns A down */
 #define SETTING_OLD_CHAIN_END 67
 #define SETTING_INSTRUMENT 67
 #define SETTING_TRIM 68
@@ -208,6 +213,19 @@ static volatile int8_t base_value[SOUNDS][AUTO_PARAMS];
 
 static int trim_mode; /* the knobs are trimming, for the tape deck */
 static int tape_ms; /* knob moves were recorded this recently */
+
+/* The mix between A and B, -127 to 127, and each one's gain from it out of 256. In the middle
+ * both are at full level; turning toward one fades the other out. */
+static int mix_balance;
+static volatile int16_t mix_gain[STORE_LAYERS] = { 256, 256 };
+static int mixing; /* the knob is mixing: the VU meters show the mix instead of levels */
+
+static void set_mix(int balance)
+{
+  mix_balance = balance;
+  mix_gain[INSTRUMENT_TONES] = (int16_t)(balance > 0 ? 256 * (127 - balance) / 127 : 256);
+  mix_gain[INSTRUMENT_DRUMS] = (int16_t)(balance < 0 ? 256 * (127 + balance) / 127 : 256);
+}
 
 /* Knob values played live onto sounds whose keys are held, overriding what's recorded. */
 static volatile int8_t live_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
@@ -398,6 +416,7 @@ int16_t audio_render(void)
     v->high_phase += v->high_step;
   }
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    part[inst] = (part[inst] * mix_gain[inst]) >> 8;
     int32_t level = part[inst] < 0 ? -part[inst] : part[inst];
     /* The +1 lets it fall the last bit of the way, which the shift alone never would. */
     peak[inst] = level > peak[inst] ? level : peak[inst] - (peak[inst] >> PEAK_DECAY_SHIFT) - (peak[inst] > 0);
@@ -1054,6 +1073,12 @@ static void draw_frame(void)
   /* 6dB a segment from -42dBFS, so one voice at full level lights six. */
   static const int32_t meter_steps[8] = { 261, 519, 1036, 2068, 4125, 7778, 13045, 20675 };
   for (int i = 0; i < 8; i++) {
+    if (mixing) {
+      /* Each side's gain, a segment per eighth: both full in the middle. */
+      lcd_cell(cell_eq_a[i][0], cell_eq_a[i][1], mix_gain[INSTRUMENT_TONES] * 8 + 128 > 256 * i + 256);
+      lcd_cell(cell_eq_b[i][0], cell_eq_b[i][1], mix_gain[INSTRUMENT_DRUMS] * 8 + 128 > 256 * i + 256);
+      continue;
+    }
     lcd_cell(cell_eq_a[i][0], cell_eq_a[i][1], peak[INSTRUMENT_TONES] >= meter_steps[i]);
     lcd_cell(cell_eq_b[i][0], cell_eq_b[i][1], peak[INSTRUMENT_DRUMS] >= meter_steps[i]);
   }
@@ -1327,6 +1352,7 @@ static void save_changes(void)
   store.settings[SETTING_SWING] = (uint16_t)swing;
   store.settings[SETTING_PATTERN] = sides[INSTRUMENT_TONES].chain[0];
   store.settings[SETTING_INSTRUMENT] = (uint16_t)instrument;
+  store.settings[SETTING_MIX] = (uint16_t)(int16_t)mix_balance;
   regions_store();
   bases_store();
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
@@ -1336,7 +1362,7 @@ static void save_changes(void)
       store.settings[chain_setting[inst] + i] = (i < d->chain_length) ? d->chain[i] : 0;
     }
   }
-  for (int i = SETTING_KIT_ID + 1; i < SETTING_OLD_CHAIN_END; i++) {
+  for (int i = SETTING_MIX + 1; i < SETTING_OLD_CHAIN_END; i++) {
     store.settings[i] = 0; /* the old, longer chain's tail */
   }
   if (!patstore_changed(&store) && !automation_changed()) {
@@ -1460,6 +1486,8 @@ int main(void)
     d->pattern = d->chain[0];
   }
   instrument = store.settings[SETTING_INSTRUMENT] == INSTRUMENT_DRUMS ? INSTRUMENT_DRUMS : INSTRUMENT_TONES;
+  int16_t balance = (int16_t)store.settings[SETTING_MIX];
+  set_mix(balance > 127 ? 127 : (balance < -127 ? -127 : balance));
   regions_load();
   bases_load();
   /* Saves from before layers had one set of notes, played on whichever instrument was picked. */
@@ -1533,7 +1561,37 @@ int main(void)
       erase_pattern(cur.pattern);
       write_used = 1;
     }
-    /* Sound + pattern switches instrument when let go, unless it was used to start or stop. */
+    /* Sound + pattern with the left knob mixes A against B, once the knob is really turned:
+     * left of center turns B down, right of it turns A down. The LCD shows the turned-down
+     * side's level. Stopped, it saves when let go. */
+    static int mix_start, mix_live, mix_ms, mix_changed;
+    if (combo && !was_combo) {
+      mix_start = knob_read(KNOB_LEFT);
+      mix_live = 0;
+    }
+    if (combo && ++mix_ms >= KNOB_MS) {
+      int value = knob_read(KNOB_LEFT);
+      mix_ms = 0;
+      mix_live |= value > mix_start + KNOB_MOVED || value < mix_start - KNOB_MOVED;
+      if (mix_live) {
+        int balance = knob_to_deviation(value);
+        combo_used = 1;
+        if (balance != mix_balance) {
+          set_mix(balance);
+          mix_changed = 1;
+        }
+        show_message((mix_gain[balance > 0 ? INSTRUMENT_TONES : INSTRUMENT_DRUMS] * 100 + 128) / 256);
+      }
+    }
+    mixing = combo && mix_live;
+    if (!combo && mix_changed && !playing) {
+      mix_changed = 0;
+      save_changes();
+    } else if (playing) {
+      mix_changed = 0; /* saves at stop with everything else */
+    }
+
+    /* Sound + pattern switches instrument when let go, unless it was used for something else. */
     if (combo && !was_combo) {
       combo_used = 0;
     } else if (!combo && was_combo && !combo_used) {
