@@ -14,14 +14,20 @@ OBJCOPY := arm-none-eabi-objcopy
 SIZE := arm-none-eabi-size
 OPENOCD := ../openocd/src/openocd -s ../openocd/tcl -f interface/cmsis-dap.cfg -c "transport select swd" -f target/efm32.cfg
 
+# Saved patterns and knob animation live in the top DATA_TOP_KB of flash.
+DATA_TOP_KB := 52
+# What the firmware info block (src/fwinfo.h) says this build is.
+FW_VERSION := $(shell git describe --always --dirty --tags --abbrev=7)
+
 CFLAGS := -mcpu=cortex-m3 -mthumb -Os -g -Wall -Wextra -std=c11 -ffreestanding \
 	-ffunction-sections -fdata-sections -DEFM32LG890F128 -DMODEL_$(MODEL) \
+	-DFW_APP='"$(APP)"' -DFW_MODEL='"$(MODEL)"' -DFW_VERSION='"$(FW_VERSION)"' -DDATA_TOP_KB=$(DATA_TOP_KB) \
 	-Isrc -Ivendor/silabs -Ivendor/cmsis
 LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -L$(BUILD) -T efm32lg890f128.ld
 
 all: $(BUILD)/$(APP).bin
 
-SOURCES := src/$(APP).c src/board.c src/startup.c
+SOURCES := src/$(APP).c src/board.c src/startup.c src/fwinfo.c
 ifneq ($(APP),potest)
 SOURCES += src/audio.c
 endif
@@ -31,9 +37,14 @@ endif
 
 $(BUILD)/memory.ld: Makefile
 	mkdir -p $(BUILD)
-	echo 'MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = $(shell echo $$(($(FLASH_KB) - 52)))K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 32K }' > $@
+	echo 'MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = $(shell echo $$(($(FLASH_KB) - $(DATA_TOP_KB))))K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 32K }' > $@
 
-$(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld $(BUILD)/memory.ld Makefile
+# Rebuilds when the version changes (a commit, or uncommitted changes), not just the sources.
+$(BUILD)/version.txt: FORCE
+	@mkdir -p $(BUILD)
+	@echo '$(FW_VERSION)' | cmp -s - $@ || echo '$(FW_VERSION)' > $@
+
+$(BUILD)/$(APP).elf: $(SOURCES) $(wildcard src/*.h) efm32lg890f128.ld $(BUILD)/memory.ld $(BUILD)/version.txt Makefile
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SOURCES) -lgcc -o $@
 	$(SIZE) $@
 
@@ -57,3 +68,6 @@ clean:
 	rm -rf build
 
 .PHONY: all status unlock flash clean
+
+FORCE:
+.PHONY: FORCE

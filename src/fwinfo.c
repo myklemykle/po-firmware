@@ -1,0 +1,18 @@
+#include "fwinfo.h"
+
+/* The linker script puts this at FWINFO_ADDR. FW_APP, FW_MODEL, FW_VERSION and DATA_TOP_KB come
+ * from the Makefile. */
+extern char __image_end[];
+
+__attribute__((section(".fwinfo"), used))
+static const fwinfo_t fwinfo = {
+  .magic = FWINFO_MAGIC,
+  .layout = 1,
+  .size = sizeof(fwinfo_t),
+  .app = FW_APP,
+  .model = FW_MODEL,
+  .version = FW_VERSION,
+  .built = __DATE__ " " __TIME__,
+  .image_bytes = (uint32_t)__image_end,
+  .data_top_bytes = DATA_TOP_KB * 1024,
+};

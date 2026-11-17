@@ -9,6 +9,10 @@ SECTIONS
   .text :
   {
     KEEP(*(.vectors))
+    /* The firmware info block (src/fwinfo.h) at a fixed address, for tools to find. */
+    ASSERT(. <= 0x100, "the vector table runs into the firmware info block");
+    . = 0x100;
+    KEEP(*(.fwinfo))
     *(.text*)
     *(.rodata*)
   } > FLASH
@@ -22,6 +26,7 @@ SECTIONS
     __data_end = .;
   } > RAM AT > FLASH
   __data_load = LOADADDR(.data);
+  __image_end = LOADADDR(.data) + SIZEOF(.data);
 
   .bss (NOLOAD) :
   {
