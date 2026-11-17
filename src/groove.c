@@ -1026,6 +1026,11 @@ static void draw_frame(void)
 
   lcd_cell(CELL_BK, 1);
   lcd_cell(CELL_PL, playing);
+  static int play_lit;
+  if (playing != play_lit) {
+    play_lit = playing;
+    play_led(playing);
+  }
   lcd_cell(CELL_RC, write_mode || write_held);
   lcd_cell(CELL_DK, saving);
   lcd_cell(CELL_TP, trim_mode || tape_ms > 0);

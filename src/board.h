@@ -2,8 +2,9 @@
  *
  * Pin map from https://hackingthepo.weebly.com/ (a PO-1x), so far confirmed on a PO-24 for
  * the LEDs, LCD and keys. Leave PF0 (SWCLK, also the Play LED) and PF1 (SWDIO, also line-in
- * sense) alone: taking them over would cut off the debugger we flash through. PC15 (SWO, also
- * line-out sense) is safe as an input.
+ * sense) alone: taking them over would cut off the debugger we flash through. play_led() is the
+ * exception, taking PF0 only while it's lit. PC15 (SWO, also line-out sense) is safe as an
+ * input.
  */
 #ifndef BOARD_H
 #define BOARD_H
@@ -38,6 +39,9 @@ enum { LED_OFF, LED_LOW, LED_MED, LED_HIGH };
 extern volatile uint8_t led_level[16];
 void led_scan_start(void);
 void led_scan_stop(void); /* and every LED off, as before sleeping */
+
+/* The Play LED is on SWCLK: lighting it takes the pin from the debugger until it's turned off. */
+void play_led(int on);
 
 /* Keys, as bits: 0-15 are the numbered keys. */
 #define KEY_SOUND (1UL << 16)

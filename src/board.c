@@ -96,6 +96,24 @@ void led_scan_start(void)
   TIMER1->CMD = TIMER_CMD_START;
 }
 
+/* Weakly, at 0.5mA, which is also bright enough: the PI's probe can still be driving SWCLK low after a debug session, and the
+ * two shouldn't fight hard. */
+void play_led(int on)
+{
+  static const pin_t swclk = { PF, 0 };
+
+  if (on) {
+    GPIO->P[PF].CTRL = (GPIO->P[PF].CTRL & ~_GPIO_P_CTRL_DRIVEMODE_MASK) | GPIO_P_CTRL_DRIVEMODE_LOWEST;
+    pin_high(swclk);
+    pin_mode(swclk, GPIO_P_MODEL_MODE0_PUSHPULLDRIVE);
+    GPIO->ROUTE &= ~GPIO_ROUTE_SWCLKPEN;
+  } else {
+    pin_mode(swclk, GPIO_P_MODEL_MODE0_DISABLED);
+    pin_low(swclk);
+    GPIO->ROUTE |= GPIO_ROUTE_SWCLKPEN;
+  }
+}
+
 void led_scan_stop(void)
 {
   NVIC_DisableIRQ(TIMER1_IRQn);
