@@ -1831,7 +1831,7 @@ int main(void)
       if (++tweak_ms >= KNOB_MS) {
         tweak_ms = 0;
         for (int k = 0; k < AUTO_PARAMS; k++) {
-          int value = knob_read(k ? KNOB_RIGHT : KNOB_LEFT);
+          int value = knob_read_steady(k ? KNOB_RIGHT : KNOB_LEFT);
           tweak_live[k] |= value > tweak_start[k] + KNOB_MOVED || value < tweak_start[k] - KNOB_MOVED;
           if (!tweak_live[k]) {
             continue;
@@ -1878,8 +1878,10 @@ int main(void)
         int holding = (keys & KEY_WRITE) != 0;
         uint16_t sounds = holding ? sounding(instrument) : (uint16_t)(1U << sound);
         record_ms = 0;
-        record_knob(0, knob_read(KNOB_LEFT), sounds, holding, &write_used);
-        record_knob(1, knob_read(KNOB_RIGHT), sounds, holding, &write_used);
+        /* Averaged: single readings jump past KNOB_NOISE every second or two, which would stamp
+         * a resting knob's position into the pattern. */
+        record_knob(0, knob_read_steady(KNOB_LEFT), sounds, holding, &write_used);
+        record_knob(1, knob_read_steady(KNOB_RIGHT), sounds, holding, &write_used);
       }
     } else if (!tweak_records) {
       record_knob_disarm();
