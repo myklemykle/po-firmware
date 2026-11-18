@@ -1,4 +1,4 @@
-# Firmware for Pocket Operators. APP picks the program in src/: potest, dtmf or groove.
+# Firmware for Pocket Operators. APP picks the program in src/: potest, dtmf or futel.
 # MODEL picks a digit map: PO24, PO16, PO14 or PO12.
 APP ?= potest
 MODEL ?= PO24
@@ -31,7 +31,7 @@ SOURCES := src/$(APP).c src/board.c src/startup.c src/fwinfo.c
 ifneq ($(APP),potest)
 SOURCES += src/audio.c
 endif
-ifeq ($(APP),groove)
+ifeq ($(APP),futel)
 SOURCES += src/patstore.c src/automation.c
 endif
 

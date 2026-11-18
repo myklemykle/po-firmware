@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/drum_kit.h: groove's sample player kit.
+"""Generate src/drum_kit.h: futel's sample player kit.
 
 Keys 1-4 are zones of "welcome to futel", 5-12 of "if you'd like to make a call" and 13-16 of
 "you are too late", each recording stored once. The synthesized drums below fill any key no

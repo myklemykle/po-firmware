@@ -17,7 +17,7 @@ typedef struct {
   uint32_t magic;
   uint16_t layout;          /* 1 */
   uint16_t size;            /* sizeof(fwinfo_t) */
-  char app[16];             /* "groove" */
+  char app[16];             /* "futel" */
   char model[8];            /* the PO it's built for: "PO24" */
   char version[40];         /* git describe of the build */
   char built[24];           /* __DATE__ " " __TIME__ */

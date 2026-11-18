@@ -70,7 +70,7 @@
  * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
  */
 #ifndef MODEL_PO24
-#error "groove uses the PO-24 LCD map"
+#error "futel uses the PO-24 LCD map"
 #endif
 
 #include "audio.h"
