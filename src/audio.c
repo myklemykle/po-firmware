@@ -25,8 +25,8 @@ static const pin_t mclk = { PE, 2 };
 static const uint8_t codec_setup[][2] = {
   { 0x05, 0xa1 }, /* auto-detect speed, MCLK / 2 */
   { 0x06, 0x27 }, /* slave, I2S, 16-bit */
-  { 0x02, 0x9e }, /* codec up; ADC and PGA stay down */
-  { 0x26, 0xf0 }, /* PCM and ADC mix channel swap */
+  { 0x02, 0x00 }, /* everything up, the ADCs' charge pump included (line in: sync left, audio right) */
+  { 0x26, 0xf0 }, /* PCM (output) channels swapped, ADCs straight */
   { 0x08, 0x81 }, /* AIN1A to ADCA */
   { 0x09, 0x81 }, /* AIN1B to ADCB */
   { 0x12, 0x00 }, /* ALCA soft ramp off */
@@ -106,9 +106,9 @@ static void i2s_init(void)
   USART1->CLKDIV = (uint32_t)(256ULL * HFXO_HZ / (2 * bit_clock)) - 256;
   USART1->I2SCTRL = USART_I2SCTRL_FORMAT_W16D16 | USART_I2SCTRL_JUSTIFY_LEFT
                     | USART_I2SCTRL_DELAY | USART_I2SCTRL_EN;
-  USART1->ROUTE = USART_ROUTE_TXPEN | USART_ROUTE_CSPEN | USART_ROUTE_CLKPEN
+  USART1->ROUTE = USART_ROUTE_TXPEN | USART_ROUTE_RXPEN | USART_ROUTE_CSPEN | USART_ROUTE_CLKPEN
                   | USART_ROUTE_LOCATION_LOC1;
-  USART1->CMD = USART_CMD_MASTEREN | USART_CMD_TXEN;
+  USART1->CMD = USART_CMD_MASTEREN | USART_CMD_TXEN | USART_CMD_RXEN;
 }
 
 /* Send a stop and report failure. */
@@ -277,8 +277,52 @@ int audio_volume(void)
   return volume;
 }
 
+/* Codec registers for a debugger to try out: write (1 << 31) | reg << 8 to read one, and also
+ * (1 << 30) | value to write it first. Answered with (1 << 29) | reg << 8 | what it reads back. */
+volatile uint32_t audio_codec_mailbox;
+
+static void poll_codec_mailbox(void)
+{
+  uint32_t m = audio_codec_mailbox;
+  if (m & (1UL << 31)) {
+    uint8_t reg = (m >> 8) & 0xff;
+    if (m & (1UL << 30)) {
+      codec_write(reg, m & 0xff);
+    }
+    int value = codec_read(reg);
+    audio_codec_mailbox = (1UL << 29) | (uint32_t)reg << 8 | (value & 0xff);
+  }
+}
+
+static const pin_t line_in_sense = { PF, 1 }; /* also SWDIO */
+static int line_in_plugged;
+
+int audio_line_in_plugged(void)
+{
+  return line_in_plugged;
+}
+
 void audio_poll_plug(void)
 {
+  poll_codec_mailbox();
+  /* PF1 is SWDIO too, and left disabled so the debugger keeps it. Every 100ms, make it an input
+   * just long enough to read, then give it back. */
+  static int sense_ms;
+  if (++sense_ms >= 100) {
+    sense_ms = 0;
+    __disable_irq();
+    uint32_t model = GPIO->P[PF].MODEL;
+    GPIO->P[PF].MODEL = (model & ~_GPIO_P_MODEL_MODE1_MASK) | GPIO_P_MODEL_MODE1_INPUT;
+    __NOP(); __NOP(); __NOP(); __NOP();
+    int sense = pin_read(line_in_sense);
+    GPIO->P[PF].MODEL = model;
+    __enable_irq();
+    if (sense == (int)audio_in_stats.sense) {
+      line_in_plugged = sense; /* the same twice running */
+    }
+    audio_in_stats.sense = sense;
+    audio_in_stats.pf_model = model;
+  }
   static int ms;
 
   if (pin_read(line_out_sense) != plugged) {
@@ -297,48 +341,176 @@ uint32_t audio_phase_step(uint32_t hz)
   return (uint32_t)(((uint64_t)hz << 32) / SAMPLE_RATE);
 }
 
-/* The USART TX interrupt feeds I2S: at 16 bits per frame its buffer only lasts about 10us.
- * Underruns glitch the I2S clocks, which seems to silence the codec, so this only hands over
- * samples rendered ahead. Rendering happens in batches in PendSV, below the LED scan, so its
- * cost only has to fit on average rather than within every sample. */
-#define RING 64 /* 1.4ms */
-#define RING_MASK (RING - 1)
-static int16_t ring[RING];
-static volatile uint32_t ring_head, ring_tail;
+/* I2S both ways by DMA, each a ping-pong between two halves of a buffer: while the DMA works
+ * through one half, the other is rendered (out) or read (in), so the CPU hears from audio once
+ * per BLOCK frames rather than per sample. Underruns glitch the I2S clocks, which seems to silence
+ * the codec; the DMA never stops for long enough. */
+#define BLOCK 64 /* frames: 1.4ms */
+#define DMA_OUT 0
+#define DMA_IN 1
 
-void USART1_TX_IRQHandler(void)
+/* The control blocks: 16 primary then 16 alternate, aligned to their size as the PL230 wants. */
+static DMA_DESCRIPTOR_TypeDef dma_blocks[32] __attribute__((aligned(512)));
+static int16_t out_buffer[2][BLOCK * 2]; /* each half: left, right, left, right... */
+static int16_t in_buffer[2][BLOCK * 2];
+static volatile int16_t *render_into; /* the half PendSV fills next, or 0 when it's done */
+
+static uint32_t dma_ctrl(int out)
 {
-  static int16_t sample;
-  static int right;
+  return (out ? DMA_CTRL_DST_INC_NONE | DMA_CTRL_SRC_INC_HALFWORD
+              : DMA_CTRL_DST_INC_HALFWORD | DMA_CTRL_SRC_INC_NONE)
+         | DMA_CTRL_DST_SIZE_HALFWORD | DMA_CTRL_SRC_SIZE_HALFWORD | DMA_CTRL_R_POWER_1
+         | ((BLOCK * 2 - 1) << _DMA_CTRL_N_MINUS_1_SHIFT) | DMA_CTRL_CYCLE_CTRL_PINGPONG;
+}
 
-  USART1->TXDOUBLE = (uint16_t)sample;
-  right = !right;
-  if (!right) {
-    uint32_t tail = ring_tail;
-    if (tail != ring_head) { /* if it ever runs dry, repeat a sample rather than stall I2S */
-      sample = ring[tail];
-      ring_tail = tail = (tail + 1) & RING_MASK;
+/* Point a control block at its half again; the end addresses are its last halfword. */
+static void dma_arm(int ch, int alt)
+{
+  DMA_DESCRIPTOR_TypeDef *d = &dma_blocks[ch + (alt ? 16 : 0)];
+  if (ch == DMA_OUT) {
+    d->SRCEND = &out_buffer[alt][BLOCK * 2 - 1];
+    d->DSTEND = (void *)&USART1->TXDOUBLE;
+  } else {
+    d->SRCEND = (void *)&USART1->RXDOUBLE;
+    d->DSTEND = &in_buffer[alt][BLOCK * 2 - 1];
+  }
+  d->CTRL = dma_ctrl(ch == DMA_OUT);
+}
+
+/* Line in, measured for a debugger (or the Pocket Integrator's poread) to look at. */
+volatile struct audio_in_stats audio_in_stats;
+
+/* Sync pulses: a square pulse of a few ms, which this input (AC-coupled) shows as a jump to
+ * near full scale that falls back below zero when the pulse ends. Arm low, fire high. */
+#define SYNC_HIGH 8000
+#define SYNC_LOW 2000
+
+__attribute__((weak)) void audio_sync_pulse(uint32_t at)
+{
+  (void)at;
+}
+
+/* A block of line in: sync on the left, audio (unused yet) on the right. */
+static void line_in(const int16_t *frames)
+{
+  static uint32_t now, last, windowed;
+  static int armed;
+  static int16_t lo[2], hi[2];
+
+  for (int i = 0; i < BLOCK; i++, now++) {
+    for (int c = 0; c < 2; c++) {
+      int16_t s = frames[2 * i + c];
+      if (s < lo[c]) lo[c] = s;
+      if (s > hi[c]) hi[c] = s;
     }
-    if (((ring_head - tail) & RING_MASK) < RING / 2) {
-      SCB->ICSR = SCB_ICSR_PENDSVSET_Msk;
+    int16_t sync = frames[2 * i];
+    if (armed && sync > SYNC_HIGH) {
+      armed = 0;
+      audio_in_stats.pulses++;
+      audio_in_stats.pulse_gap = now - last;
+      last = now;
+      audio_sync_pulse(now);
+    } else if (!armed && sync < SYNC_LOW) {
+      armed = 1;
     }
+  }
+  audio_in_stats.frames += BLOCK;
+  if ((windowed += BLOCK) >= SAMPLE_RATE / 4) { /* a quarter second */
+    windowed = 0;
+    for (int c = 0; c < 2; c++) {
+      audio_in_stats.lo[c] = lo[c];
+      audio_in_stats.hi[c] = hi[c];
+      lo[c] = hi[c] = 0;
+    }
+    audio_in_stats.windows++;
+  }
+}
+
+/* A half finished: re-arm it (the DMA has moved on to the other), then fill or read it. */
+void DMA_IRQHandler(void)
+{
+  uint32_t done = DMA->IF;
+
+  DMA->IFC = done;
+  if (done & (1U << DMA_OUT)) {
+    int alt = !(DMA->CHALTS & (1U << DMA_OUT)); /* the one it's not on now */
+    dma_arm(DMA_OUT, alt);
+    if (render_into) {
+      audio_in_stats.late_renders++;
+    }
+    render_into = out_buffer[alt];
+    SCB->ICSR = SCB_ICSR_PENDSVSET_Msk;
+  }
+  if (done & (1U << DMA_IN)) {
+    int alt = !(DMA->CHALTS & (1U << DMA_IN));
+    dma_arm(DMA_IN, alt);
+    line_in(in_buffer[alt]);
   }
 }
 
 void PendSV_Handler(void)
 {
-  uint32_t head = ring_head;
+  volatile int16_t *into = render_into;
 
-  while (((head + 1) & RING_MASK) != ring_tail) {
-    ring[head] = audio_render(); /* the same sample goes to both channels */
-    ring_head = head = (head + 1) & RING_MASK;
+  if (into) {
+    for (int i = 0; i < BLOCK; i++) {
+      int16_t s = audio_render(); /* the same sample goes to both channels */
+      into[2 * i] = s;
+      into[2 * i + 1] = s;
+    }
+    render_into = 0;
   }
+}
+
+/* Start both channels from the first half, the input on a left frame so that left stays even. */
+static void dma_start(void)
+{
+  CMU->HFCORECLKEN0 |= CMU_HFCORECLKEN0_DMA;
+  DMA->CONFIG = DMA_CONFIG_EN;
+  DMA->CTRLBASE = (uint32_t)dma_blocks;
+  DMA->CH[DMA_OUT].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1TXBL;
+  DMA->CH[DMA_IN].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1RXDATAV;
+  DMA->CHUSEBURSTC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->CHREQMASKC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->CHALTC = (1U << DMA_OUT) | (1U << DMA_IN);
+  for (int ch = 0; ch < 2; ch++) {
+    dma_arm(ch, 0);
+    dma_arm(ch, 1);
+  }
+  render_into = 0;
+  DMA->IFC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->IEN = (1U << DMA_OUT) | (1U << DMA_IN);
+  NVIC_SetPriority(DMA_IRQn, 0);
+  NVIC_ClearPendingIRQ(DMA_IRQn);
+  NVIC_EnableIRQ(DMA_IRQn);
+  DMA->CHENS = 1U << DMA_OUT;
+  /* The USART holds two frames and says whether the first is a right one: drop rights until a
+   * left is first, and stop it moving on by starting the DMA before the next read. */
+  __disable_irq();
+  for (uint32_t t = 0; t < 100000; t++) {
+    uint32_t status = USART1->STATUS;
+    if (!(status & USART_STATUS_RXDATAV)) {
+      continue;
+    }
+    if (!(status & USART_STATUS_RXDATAVRIGHT)) {
+      break;
+    }
+    (void)USART1->RXDOUBLE;
+  }
+  DMA->CHENS = 1U << DMA_IN;
+  __enable_irq();
+}
+
+static void dma_stop(void)
+{
+  NVIC_DisableIRQ(DMA_IRQn);
+  DMA->CHENC = (1U << DMA_OUT) | (1U << DMA_IN);
 }
 
 void audio_sleep(void)
 {
   codec_write(0x0f, 0xf2); /* muted, to soften the drop */
-  NVIC_DisableIRQ(USART1_TX_IRQn);
+  dma_stop();
   pin_low(codec_reset);
 }
 
@@ -348,7 +520,7 @@ void audio_wake(void)
   codec_init();
   plugged = pin_read(line_out_sense);
   codec_set_output();
-  NVIC_EnableIRQ(USART1_TX_IRQn);
+  dma_start();
 }
 
 void audio_init(void)
@@ -358,10 +530,8 @@ void audio_init(void)
   clock_init();
   mclk_init();
   i2s_init();
-  USART1->IEN = USART_IEN_TXBL;
-  NVIC_SetPriority(USART1_TX_IRQn, 0);
   NVIC_SetPriority(PendSV_IRQn, AUDIO_RENDER_PRIORITY);
-  NVIC_EnableIRQ(USART1_TX_IRQn);
+  dma_start();
   i2c_init();
   codec_init();
   plugged = pin_read(line_out_sense);

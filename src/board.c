@@ -312,6 +312,23 @@ void lcd_digits(int value)
   }
 }
 
+/* Raw segments for the three digits, bit 0 = a through bit 6 = g, as in digit_font. */
+void lcd_glyphs(uint8_t a, uint8_t b, uint8_t c)
+{
+  const uint8_t glyphs[3] = { a, b, c };
+
+  for (int d = 0; d < 3; d++) {
+    for (int s = 0; s < 7; s++) {
+      lcd_cell(digit_map[d][s].com, digit_map[d][s].seg, glyphs[d] & (1 << s));
+    }
+  }
+}
+
+uint8_t lcd_digit_glyph(int digit)
+{
+  return digit_font[digit % 10];
+}
+
 /* The leading 1 is the hour's tens; the three digits are its units and the minutes. */
 void lcd_time(int hours, int minutes)
 {

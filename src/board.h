@@ -62,6 +62,10 @@ void lcd_time(int hours, int minutes); /* the digits as a 12-hour clock: 1-12, t
 void lcd_clear(void);
 void lcd_cell(int com, int seg, int on);
 void lcd_digits(int value);
+void lcd_glyphs(uint8_t a, uint8_t b, uint8_t c); /* raw segments, bit 0 = a ... bit 6 = g */
+uint8_t lcd_digit_glyph(int digit);
+#define GLYPH_S 0x6d
+#define GLYPH_Y 0x6e
 void lcd_flush(void);
 
 #endif

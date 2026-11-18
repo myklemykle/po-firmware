@@ -23,6 +23,10 @@
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
+ *   solo + bpm           sync: SY0 (own clock) or SY4 (follow 2 pulses per beat on the left of
+ *                        line in, as stock), shown as SY0/SY4. SY4 is only offered with something
+ *                        in the jack, and pulling it out goes back to SY0. In SY4, play waits for
+ *                        the first pulse to start the bar.
  *   sound + pattern      switch instrument, between A and B, on letting go unless play was
  *                        pressed meanwhile
  *   sound + knobs, on B  trim the selected sound: left moves its start, right its end, anywhere
@@ -188,6 +192,22 @@ static volatile uint32_t tone_samples;
 static volatile int swing; /* percent */
 static volatile uint32_t samples_into_step, samples_this_step;
 static volatile uint32_t sample_clock;
+
+/* Sync in (SY4): pulses on the line in's left channel, two a beat as Pocket Operators send them,
+ * drive the even steps. The odd step between falls at half the last gap between pulses, with
+ * swing. Without pulses the sequence holds where it is. Play arms it, and the first pulse after
+ * starts the bar; the Play LED lights meanwhile, so a Pocket Integrator starts sending. */
+#define SYNC_GAP_MIN (SAMPLE_RATE / 20) /* 50ms: 300 BPM */
+#define SYNC_GAP_MAX (SAMPLE_RATE * 2)  /* 2s: 15 BPM */
+static int sync_mode;                     /* 0 (SY0: our own clock) or 4 (SY4: follow sync in) */
+static volatile int sync_waiting;         /* playing, until the first pulse starts the bar */
+static volatile int sync_timer_armed;     /* the odd step between pulses is scheduled */
+static volatile int sync_pulse_pending;   /* for the RTC interrupt to act on */
+static volatile uint32_t sync_gap;        /* samples between the last two pulses, 0 until known */
+/* For a debugger: how following has gone since boot. */
+volatile struct {
+  uint32_t starts, pulse_steps, timer_steps, early_pulses, short_pulses;
+} sync_stats;
 
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
@@ -565,14 +585,46 @@ static int next_chain_position(const side_t *d)
   return d->chain_restart ? 0 : (d->chain_position + 1) % d->chain_length;
 }
 
-void RTC_IRQHandler(void)
+/* From the audio interrupt, at each pulse: note the tempo, and have the RTC interrupt (where the
+ * steps happen) take the step. */
+void audio_sync_pulse(uint32_t at)
 {
-  uint32_t flags = RTC->IF;
+  static uint32_t last;
+  uint32_t gap = at - last;
 
-  RTC->IFC = flags & (RTC_IF_COMP0 | RTC_IF_COMP1); /* COMP1 only wakes the CPU from sleep */
-  if (!(flags & RTC_IF_COMP0) || !playing) {
+  if (gap < SYNC_GAP_MIN) {
+    sync_stats.short_pulses++; /* the same pulse again: no step is that short */
     return;
   }
+  last = at;
+  if (gap <= SYNC_GAP_MAX) {
+    sync_gap = gap;
+  }
+  if (sync_mode) {
+    sync_pulse_pending = 1;
+    NVIC_SetPendingIRQ(RTC_IRQn);
+  }
+}
+
+/* The step clock, from the pulses: a step is a quarter of a beat, half the gap between pulses. */
+static void follow_sync_tempo(void)
+{
+  uint32_t gap = sync_gap;
+
+  if (gap) {
+    ticks_per_step_q8 = (uint32_t)(((uint64_t)gap * LF_HZ * 256U) / (SAMPLE_RATE * 2U));
+    tone_samples = gap / 4;
+  }
+}
+
+static int sync_bpm(void)
+{
+  uint32_t gap = sync_gap;
+  return gap ? (int)((SAMPLE_RATE * 30U + gap / 2) / gap) : bpm;
+}
+
+static void advance_step(void)
+{
   /* Audio renders above this level, so it must never see the new step with the old position. */
   __disable_irq();
   step = (step + 1) % STEPS;
@@ -592,8 +644,59 @@ void RTC_IRQHandler(void)
   }
   samples_into_step = 0;
   __enable_irq();
+}
+
+/* A pulse: the next even step plays now (step 0 if it's the first since play), and the odd one
+ * after it is scheduled. A pulse that comes before the odd step played plays that on the way. */
+static void on_sync_pulse(void)
+{
+  if (sync_waiting) {
+    sync_waiting = 0;
+    sync_stats.starts++;
+  } else {
+    if (!(step & 1)) {
+      advance_step();
+      fire_step();
+      sync_stats.early_pulses++;
+    }
+    advance_step();
+  }
+  sync_stats.pulse_steps++;
   fire_step();
+  follow_sync_tempo();
+  tick_fraction = 0;
+  next_tick = RTC->CNT;
   schedule_next_step();
+  sync_timer_armed = 1;
+}
+
+void RTC_IRQHandler(void)
+{
+  uint32_t flags = RTC->IF;
+
+  RTC->IFC = flags & (RTC_IF_COMP0 | RTC_IF_COMP1); /* COMP1 only wakes the CPU from sleep */
+  if (sync_pulse_pending) {
+    sync_pulse_pending = 0;
+    if (playing && sync_mode) {
+      on_sync_pulse();
+      return; /* any COMP0 seen here was for the old schedule */
+    }
+  }
+  if (!(flags & RTC_IF_COMP0) || !playing) {
+    return;
+  }
+  if (sync_mode) {
+    if (!sync_timer_armed) {
+      return;
+    }
+    sync_timer_armed = 0; /* the odd step; the even one after waits for its pulse */
+    sync_stats.timer_steps++;
+  }
+  advance_step();
+  fire_step();
+  if (!sync_mode) {
+    schedule_next_step();
+  }
 }
 
 /* Start the clock from the top with these sides playing, a bit each. */
@@ -610,6 +713,15 @@ static void start(int which)
   }
   step = 0;
   skip_next_step[0] = skip_next_step[1] = 0;
+  if (sync_mode) {
+    /* Step 0 waits for the first pulse. */
+    sync_waiting = 1;
+    sync_timer_armed = 0;
+    follow_sync_tempo();
+    playing = 1;
+    NVIC_EnableIRQ(RTC_IRQn);
+    return;
+  }
   tick_fraction = 0;
   next_tick = RTC->CNT;
   schedule_next_step();
@@ -634,8 +746,28 @@ static void stop_all(void)
 {
   NVIC_DisableIRQ(RTC_IRQn);
   playing = 0;
+  sync_waiting = sync_timer_armed = 0;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
     sides[inst].playing = sides[inst].waiting = 0;
+  }
+  NVIC_EnableIRQ(RTC_IRQn);
+}
+
+/* SY0 or SY4. Playing, SY0 carries on from here on our own clock; SY4 waits for the next pulse. */
+static void set_sync_mode(int mode)
+{
+  NVIC_DisableIRQ(RTC_IRQn);
+  int was = sync_mode;
+  sync_mode = mode;
+  sync_timer_armed = 0;
+  if (!mode) {
+    set_bpm(bpm);
+    if (playing && was) {
+      sync_waiting = 0;
+      tick_fraction = 0;
+      next_tick = RTC->CNT;
+      schedule_next_step();
+    }
   }
   NVIC_EnableIRQ(RTC_IRQn);
 }
@@ -762,9 +894,18 @@ static void show_time(void)
   lcd_flush();
 }
 
+static int message_sync = -1; /* showing SY<n> instead of a number */
+
 static void show_message(int value)
 {
   message_value = value;
+  message_sync = -1;
+  message_ms = MESSAGE_MS;
+}
+
+static void show_sync_mode(void)
+{
+  message_sync = sync_mode;
   message_ms = MESSAGE_MS;
 }
 
@@ -1022,7 +1163,11 @@ static void draw_frame(void)
   }
 
   lcd_clear();
-  lcd_digits(message_ms > 0 ? message_value : bpm);
+  if (message_ms > 0 && message_sync >= 0) {
+    lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
+  } else {
+    lcd_digits(message_ms > 0 ? message_value : sync_mode ? sync_bpm() : bpm);
+  }
 
   lcd_cell(CELL_BK, 1);
   lcd_cell(CELL_PL, playing);
@@ -1613,6 +1758,17 @@ int main(void)
       left_live = right_live = 0;
       left_start = knob_read(KNOB_LEFT);
       right_start = knob_read(KNOB_RIGHT);
+    }
+    /* Solo + bpm: sync mode. SY4 (follow sync in) only with something in the line-in jack, as
+     * on stock firmware; pulling it out goes back to SY0. */
+    if ((pressed & KEY_BPM) && (keys & KEY_SOLO)) {
+      bpm_used = 1;
+      set_sync_mode(sync_mode == 0 && audio_line_in_plugged() ? 4 : 0);
+      show_sync_mode();
+    }
+    if (sync_mode && !audio_line_in_plugged()) {
+      set_sync_mode(0);
+      show_sync_mode();
     }
     if ((keys & KEY_BPM) && ++knob_ms >= KNOB_MS) {
       int left = knob_read(KNOB_LEFT), right = knob_read(KNOB_RIGHT);

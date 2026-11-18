@@ -16,13 +16,28 @@ void audio_sleep(void);
 void audio_wake(void);
 void audio_set_volume(int step); /* 0-15, TE's steps 1-16 */
 int audio_volume(void);
-void audio_poll_plug(void); /* follows the line-out jack; call about once per ms */
+void audio_poll_plug(void); /* follows both jacks; call about once per ms */
+int audio_line_in_plugged(void); /* something's in the line-in jack */
 uint32_t audio_phase_step(uint32_t hz); /* for a 32-bit phase accumulator */
 
-/* The program supplies this. It's called from the highest priority interrupt, per sample. */
+struct audio_in_stats {
+  uint32_t frames, windows;
+  int16_t lo[2], hi[2]; /* each line-in channel's range over the last quarter second */
+  uint32_t pulses, pulse_gap; /* sync pulses on the left channel, and the last gap in samples */
+  uint32_t sense, pf_model; /* line-in sense (PF1) as last read, and PF's pin modes */
+  uint32_t late_renders; /* output halves that came round again before they were rendered */
+};
+extern volatile struct audio_in_stats audio_in_stats;
+extern volatile uint32_t audio_codec_mailbox;
+
+/* Sync in: called from the audio interrupt at each pulse's leading edge on the left channel, with
+ * the time in samples (SAMPLE_RATE) since audio started. The program may define it. */
+void audio_sync_pulse(uint32_t at);
+
+/* The program supplies this. It's called per sample, in batches, from PendSV. */
 int16_t audio_render(void);
 
-/* Interrupt priorities: I2S output, the LED scan's timed pulses, then audio_render in batches,
+/* Interrupt priorities: the I2S DMA, the LED scan's timed pulses, then audio_render in batches,
  * then anything an app adds, such as a step clock. Anything audio_render shares with lower
  * levels or the main loop needs masking there. */
 #define AUDIO_RENDER_PRIORITY 2
