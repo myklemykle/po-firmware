@@ -9,7 +9,7 @@ Firmware for Pocket Operators (EFM32LG), flashed over SWD by a Pocket Integrator
 Pin maps are from https://hackingthepo.weebly.com/,
 which covers the PO-12/14/16. The PO-24 map was traced from photos (lcd_map_photos.md).
 
-Attach the PI running the debugprobe firmware (`syncmaker/debugprobe`), batteries out,
+Attach the Pocket Integrator running its debugprobe firmware, batteries out,
 dummy plugs in both audio jacks.
 
     make APP=dtmf MODEL=PO24  # APP in src/; MODEL picks the digit map
