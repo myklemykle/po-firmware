@@ -96,18 +96,25 @@ void led_scan_start(void)
   TIMER1->CMD = TIMER_CMD_START;
 }
 
-/* Weakly, at 0.5mA, which is also bright enough: the PI's probe can still be driving SWCLK low after a debug session, and the
- * two shouldn't fight hard. */
+/* Weakly, at 1mA: the PI can still be driving SWCLK low after a debug session, and the two shouldn't fight hard. (0.5mA
+ * was bright enough to see, but too weak for the PI to read through the LED on pad 6.)
+ *
+ * Pulsed at 1kHz, half the time, from the LED scan (TIMER1_IRQHandler): the Pocket
+ * Integrator watches this pin for rising edges and decides the PO has stopped when they stop coming, so a steadily lit LED
+ * reads as stopped after one bar. */
+static const pin_t swclk = { PF, 0 };
+static volatile int play_led_pulsing;
+
 void play_led(int on)
 {
-  static const pin_t swclk = { PF, 0 };
-
   if (on) {
-    GPIO->P[PF].CTRL = (GPIO->P[PF].CTRL & ~_GPIO_P_CTRL_DRIVEMODE_MASK) | GPIO_P_CTRL_DRIVEMODE_LOWEST;
-    pin_high(swclk);
+    GPIO->P[PF].CTRL = (GPIO->P[PF].CTRL & ~_GPIO_P_CTRL_DRIVEMODE_MASK) | GPIO_P_CTRL_DRIVEMODE_LOW;
+    pin_low(swclk);
     pin_mode(swclk, GPIO_P_MODEL_MODE0_PUSHPULLDRIVE);
     GPIO->ROUTE &= ~GPIO_ROUTE_SWCLKPEN;
+    play_led_pulsing = 1;
   } else {
+    play_led_pulsing = 0;
     pin_mode(swclk, GPIO_P_MODEL_MODE0_DISABLED);
     pin_low(swclk);
     GPIO->ROUTE |= GPIO_ROUTE_SWCLKPEN;
@@ -155,6 +162,13 @@ void TIMER1_IRQHandler(void)
   TIMER1->IFC = TIMER_IFC_OF;
   if (phase == 0) {
     row = (row + 1) & 3;
+    if (play_led_pulsing) {
+      if (row < 2) {
+        pin_high(swclk);
+      } else {
+        pin_low(swclk);
+      }
+    }
     for (int col = 0; col < 4; col++) {
       levels[col] = led_level[row * 4 + col];
       if (levels[col] != LED_OFF) {
