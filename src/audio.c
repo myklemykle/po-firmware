@@ -51,6 +51,8 @@ static const uint8_t line_out_volume[16] = {
 static int volume = DEFAULT_VOLUME;
 static int plugged;
 
+static void dma_keep_running(void);
+
 static void fail(int code)
 {
   lcd_show(code);
@@ -304,6 +306,7 @@ int audio_line_in_plugged(void)
 
 void audio_poll_plug(void)
 {
+  dma_keep_running();
   poll_codec_mailbox();
   /* PF1 is SWDIO too, and left disabled so the debugger keeps it. Every 100ms, make it an input
    * just long enough to read, then give it back. */
@@ -354,6 +357,7 @@ static DMA_DESCRIPTOR_TypeDef dma_blocks[32] __attribute__((aligned(512)));
 static int16_t out_buffer[2][BLOCK * 2]; /* each half: left, right, left, right... */
 static int16_t in_buffer[2][BLOCK * 2];
 static volatile int16_t *render_into; /* the half PendSV fills next, or 0 when it's done */
+volatile uint32_t audio_restarts; /* times the DMA had stopped and was started again */
 
 static uint32_t dma_ctrl(int out)
 {
@@ -462,16 +466,12 @@ void PendSV_Handler(void)
   }
 }
 
+static int dma_running;
+
 /* Start both channels from the first half, the input on a left frame so that left stays even. */
-static void dma_start(void)
+static void dma_run(void)
 {
-  CMU->HFCORECLKEN0 |= CMU_HFCORECLKEN0_DMA;
-  DMA->CONFIG = DMA_CONFIG_EN;
-  DMA->CTRLBASE = (uint32_t)dma_blocks;
-  DMA->CH[DMA_OUT].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1TXBL;
-  DMA->CH[DMA_IN].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1RXDATAV;
-  DMA->CHUSEBURSTC = (1U << DMA_OUT) | (1U << DMA_IN);
-  DMA->CHREQMASKC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->CHENC = (1U << DMA_OUT) | (1U << DMA_IN);
   DMA->CHALTC = (1U << DMA_OUT) | (1U << DMA_IN);
   for (int ch = 0; ch < 2; ch++) {
     dma_arm(ch, 0);
@@ -479,10 +479,7 @@ static void dma_start(void)
   }
   render_into = 0;
   DMA->IFC = (1U << DMA_OUT) | (1U << DMA_IN);
-  DMA->IEN = (1U << DMA_OUT) | (1U << DMA_IN);
-  NVIC_SetPriority(DMA_IRQn, 0);
   NVIC_ClearPendingIRQ(DMA_IRQn);
-  NVIC_EnableIRQ(DMA_IRQn);
   DMA->CHENS = 1U << DMA_OUT;
   /* The USART holds two frames and says whether the first is a right one: drop rights until a
    * left is first, and stop it moving on by starting the DMA before the next read. */
@@ -499,10 +496,37 @@ static void dma_start(void)
   }
   DMA->CHENS = 1U << DMA_IN;
   __enable_irq();
+  dma_running = 1;
+}
+
+static void dma_start(void)
+{
+  CMU->HFCORECLKEN0 |= CMU_HFCORECLKEN0_DMA;
+  DMA->CONFIG = DMA_CONFIG_EN;
+  DMA->CTRLBASE = (uint32_t)dma_blocks;
+  DMA->CH[DMA_OUT].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1TXBL;
+  DMA->CH[DMA_IN].CTRL = DMA_CH_CTRL_SOURCESEL_USART1 | DMA_CH_CTRL_SIGSEL_USART1RXDATAV;
+  DMA->CHUSEBURSTC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->CHREQMASKC = (1U << DMA_OUT) | (1U << DMA_IN);
+  DMA->IEN = (1U << DMA_OUT) | (1U << DMA_IN);
+  NVIC_SetPriority(DMA_IRQn, 0);
+  dma_run();
+  NVIC_EnableIRQ(DMA_IRQn);
+}
+
+/* With interrupts off for longer than both halves take (a flash erase is about 20ms), the DMA
+ * finishes the second half with nothing re-armed and stops, and I2S with it: start it again. */
+static void dma_keep_running(void)
+{
+  if (dma_running && !(DMA->CHENS & (1U << DMA_OUT))) {
+    audio_restarts++;
+    dma_run();
+  }
 }
 
 static void dma_stop(void)
 {
+  dma_running = 0;
   NVIC_DisableIRQ(DMA_IRQn);
   DMA->CHENC = (1U << DMA_OUT) | (1U << DMA_IN);
 }
