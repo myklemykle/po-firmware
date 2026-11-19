@@ -1,5 +1,5 @@
 import cv2,numpy as np,json,sys
-D='/Volumes/External/mykle/Downloads/'; OUT=sys.argv[1]
+D=sys.argv[2].rstrip('/')+'/' if len(sys.argv)>2 else './'; OUT=sys.argv[1]  # photos IMG_<n>.JPG in D
 W,H=1600,640; K=4032/2000
 # rough LCD corners TL,TR,BR,BL read from the 1500x2000 previews
 C=dict(
