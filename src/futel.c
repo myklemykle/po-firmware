@@ -101,7 +101,7 @@
 #define SLEEP_POLL_TICKS (LF_HZ / 32) /* asleep, wake this often to look at the keys */
 #define WAKE_RELEASE_MS 50 /* after waking, the waking key must be up this long */
 #define SAVE_MIN_MV 2100 /* flash needs 1.98V and draws up to 74mA, so leave some margin */
-#define SAVE_FADE_MS 150 /* longer than any tone still ringing at stop */
+#define SAVE_FADE_MS 20 /* for the last rendered audio to play out before the stall */
 #define SAVE_SHOW_MS 300 /* the write is far quicker than the LCD could show */
 #define MESSAGE_MS 1000
 #define KNOB_MS 20
@@ -1263,9 +1263,30 @@ static int last_knob[AUTO_PARAMS] = { -1, -1 };
 static int knob_active_ms[AUTO_PARAMS];
 static int last_point[AUTO_PARAMS] = { -1, -1 };
 
+static int knob_read_steady(uint32_t knob);
+
+/* The median of a knob's last three (averaged) readings, KNOB_MS apart: a glitch lasting a few
+ * ms, as seen when notes start, never counts as a turn. */
+static int knob_history[AUTO_PARAMS][3], knob_history_fresh[AUTO_PARAMS];
+
+static int knob_filtered(int param)
+{
+  int v = knob_read_steady(param ? KNOB_RIGHT : KNOB_LEFT);
+  int *h = knob_history[param];
+  if (!knob_history_fresh[param]) {
+    h[0] = h[1] = v;
+    knob_history_fresh[param] = 1;
+  }
+  int a = h[0], b = h[1];
+  h[0] = b;
+  h[1] = v;
+  return a > b ? (b > v ? b : (a > v ? v : a)) : (a > v ? a : (b > v ? v : b));
+}
+
 /* A knob only records once it moves from where it was when recording became possible. */
 static void record_knob_disarm(void)
 {
+  knob_history_fresh[0] = knob_history_fresh[1] = 0;
   for (int a = 0; a < AUTO_PARAMS; a++) {
     last_knob[a] = -1;
     knob_active_ms[a] = 0;
@@ -1536,6 +1557,19 @@ static void save_changes(void)
   saving = 0;
 }
 
+/* Saving stalls the CPU, and with it audio, so it waits for every sound to finish. */
+static int save_wanted;
+
+static int all_silent(void)
+{
+  for (int i = 0; i < VOICES; i++) {
+    if (voices[i].samples_left > 0 || voices[i].amp > 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static void voices_silence(void)
 {
   __disable_irq();
@@ -1550,8 +1584,9 @@ static void voices_silence(void)
 /* Deep sleep until a key goes down, then wake everything and wait for it to come back up. */
 static void sleep_until_key(void)
 {
-  save_changes();
   voices_silence();
+  save_wanted = 0;
+  save_changes();
   led_scan_stop();
   audio_sleep();
 
@@ -1695,11 +1730,11 @@ int main(void)
       if (combo) {
         combo_used = 1;
         if (toggle_side(instrument)) {
-          save_changes();
+          save_wanted = 1;
         }
       } else if (playing) {
         stop_all();
-        save_changes();
+        save_wanted = 1;
       } else {
         start((1 << STORE_LAYERS) - 1);
       }
@@ -1736,7 +1771,7 @@ int main(void)
     mixing = combo && mix_live;
     if (!combo && mix_changed && !playing) {
       mix_changed = 0;
-      save_changes();
+      save_wanted = 1;
     } else if (playing) {
       mix_changed = 0; /* saves at stop with everything else */
     }
@@ -1867,7 +1902,7 @@ int main(void)
     /* Stopped, the sounds' own values save once the keys are let go. */
     if (bases_changed && !tweaking && !playing) {
       bases_changed = 0;
-      save_changes();
+      save_wanted = 1;
     }
     tweak_was = tweaking;
 
@@ -1878,15 +1913,19 @@ int main(void)
         int holding = (keys & KEY_WRITE) != 0;
         uint16_t sounds = holding ? sounding(instrument) : (uint16_t)(1U << sound);
         record_ms = 0;
-        /* Averaged: single readings jump past KNOB_NOISE every second or two, which would stamp
-         * a resting knob's position into the pattern. */
-        record_knob(0, knob_read_steady(KNOB_LEFT), sounds, holding, &write_used);
-        record_knob(1, knob_read_steady(KNOB_RIGHT), sounds, holding, &write_used);
+        /* Filtered: single readings jump past KNOB_NOISE every second or two, and further as
+         * notes start, which would stamp a resting knob's position into the pattern. */
+        record_knob(0, knob_filtered(0), sounds, holding, &write_used);
+        record_knob(1, knob_filtered(1), sounds, holding, &write_used);
       }
     } else if (!tweak_records) {
       record_knob_disarm();
     }
 
+    if (save_wanted && !playing && all_silent()) {
+      save_wanted = 0;
+      save_changes();
+    }
     update_leds(keys);
     audio_poll_plug();
     if (message_ms > 0) {
