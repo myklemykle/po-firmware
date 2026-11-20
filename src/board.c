@@ -1,6 +1,11 @@
 #include "board.h"
 #include "lcdmap.h"
 
+#ifndef LCD_BOOST
+#define LCD_BOOST 0
+#define LCD_CONTRAST 27
+#endif
+
 #define LF_CRYSTAL_TIMEOUT_MS 3000
 #define KEY_PRESS_MS 3 /* a key must read down this long to count as pressed */
 #define KEY_RELEASE_MS 30 /* and up this long to count as released: held domes can drop out briefly */
@@ -268,13 +273,14 @@ void lcd_init(void)
   LCD->CTRL &= ~LCD_CTRL_EN;
   /* At 1/3 bias an off segment still sees a third of the drive, so too much voltage shows the
    * off segments faintly. The lowest boost with contrast 27 of 31 hides them and keeps the on
-   * segments solid, matching stock POs by eye. */
+   * segments solid, matching stock POs by eye. Each model sets its own in lcdmap.h. */
   LCD->DISPCTRL = (LCD->DISPCTRL & ~(_LCD_DISPCTRL_MUX_MASK | _LCD_DISPCTRL_BIAS_MASK
                                      | _LCD_DISPCTRL_WAVE_MASK | _LCD_DISPCTRL_VLCDSEL_MASK
                                      | _LCD_DISPCTRL_VBLEV_MASK | _LCD_DISPCTRL_CONLEV_MASK))
                   | LCD_DISPCTRL_MUX_QUADRUPLEX | LCD_DISPCTRL_BIAS_ONETHIRD
                   | LCD_DISPCTRL_WAVE_LOWPOWER | LCD_DISPCTRL_VLCDSEL_VEXTBOOST
-                  | LCD_DISPCTRL_VBLEV_LEVEL0 | (27UL << _LCD_DISPCTRL_CONLEV_SHIFT);
+                  | ((uint32_t)LCD_BOOST << _LCD_DISPCTRL_VBLEV_SHIFT)
+                  | ((uint32_t)LCD_CONTRAST << _LCD_DISPCTRL_CONLEV_SHIFT);
   CMU->LCDCTRL |= CMU_LCDCTRL_VBOOSTEN;
   LCD->SEGEN = _LCD_SEGEN_SEGEN_MASK;
   while (LCD->SYNCBUSY) {
@@ -333,7 +339,9 @@ uint8_t lcd_digit_glyph(int digit)
 void lcd_time(int hours, int minutes)
 {
   lcd_digits((hours % 10) * 100 + minutes);
-  lcd_cell(0, 4, hours >= 10); /* 1X, the leading 1 */
+#ifdef LEADING_ONE
+  lcd_cell(LEADING_ONE, hours >= 10);
+#endif
 }
 
 void lcd_flush(void)
