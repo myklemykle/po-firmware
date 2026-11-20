@@ -59,8 +59,8 @@
  * the VU meters show both sides' levels while the knob is mixing.
  *
  * Stopped and untouched for SLEEP_MS, it saves and sleeps: LEDs and codec off, the CPU in deep
- * sleep, and the LCD showing only the time, which starts from when the firmware was built. Any
- * key wakes it, without doing anything else.
+ * sleep, and the LCD showing only the time: counted from the build time until the Pocket
+ * Integrator's potime sets it. Any key wakes it, without doing anything else.
  *   erasing and copying  take that instrument's recorded knob moves along
  *
  * Played sounds ring for as long as their key is held. A sound recorded live keeps that length.
@@ -81,6 +81,7 @@
 #include "automation.h"
 #include "drum_kit.h"
 #include "filter_table.h"
+#include "fwinfo.h"
 #include "font_table.h"
 #include "patstore.h"
 #include "pitch_table.h"
@@ -865,8 +866,10 @@ static int knob_read(uint32_t knob)
   return (int)ADC0->SINGLEDATA;
 }
 
-/* The time of day, kept from the RTC's ticks; it starts at the firmware's build time. */
+/* The time of day, kept from the RTC's ticks. It starts at the firmware's build time, until the
+ * Pocket Integrator sets it (potime, through fw_clock). */
 static uint32_t clock_seconds, clock_ticks, clock_last_cnt;
+fw_clock_t fw_clock; /* the Pocket Integrator's potime sets the clock through this */
 
 static void clock_init_from_build(void)
 {
@@ -881,6 +884,13 @@ static void clock_update(void)
 {
   uint32_t now = RTC->CNT;
 
+  if (fw_clock.request == FWCLOCK_SET) {
+    clock_seconds = fw_clock.seconds % 86400U;
+    clock_ticks = 0;
+    clock_last_cnt = now;
+    fw_clock.request = FWCLOCK_DONE;
+    return;
+  }
   clock_ticks += (now - clock_last_cnt) & _RTC_CNT_MASK;
   clock_last_cnt = now;
   clock_seconds = (clock_seconds + clock_ticks / LF_HZ) % 86400U;

@@ -7,7 +7,7 @@ extern char __image_end[];
 __attribute__((section(".fwinfo"), used))
 static const fwinfo_t fwinfo = {
   .magic = FWINFO_MAGIC,
-  .layout = 1,
+  .layout = FWINFO_LAYOUT,
   .size = sizeof(fwinfo_t),
   .app = FW_APP,
   .model = FW_MODEL,
@@ -15,4 +15,5 @@ static const fwinfo_t fwinfo = {
   .built = __DATE__ " " __TIME__,
   .image_bytes = (uint32_t)__image_end,
   .data_top_bytes = DATA_TOP_KB * 1024,
+  .clock_addr = (uint32_t)&fw_clock,
 };

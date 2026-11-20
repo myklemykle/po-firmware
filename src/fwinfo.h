@@ -12,6 +12,7 @@
 
 #define FWINFO_ADDR 0x100
 #define FWINFO_MAGIC 0x57464F50UL /* "POFW" as bytes */
+#define FWINFO_LAYOUT 2
 
 typedef struct {
   uint32_t magic;
@@ -23,7 +24,22 @@ typedef struct {
   char built[24];           /* __DATE__ " " __TIME__ */
   uint32_t image_bytes;     /* how much of flash, from 0, the image fills */
   uint32_t data_top_bytes;  /* its saved data (patterns etc.) is the top this many bytes of flash */
-  uint32_t reserved[6];
+  uint32_t clock_addr;      /* layout 2: where its fw_clock_t is in RAM, or 0 if it keeps no clock */
+  uint32_t reserved[5];
 } fwinfo_t;
+
+/* Setting an app's clock from outside: write seconds (since midnight), then request =
+ * FWCLOCK_SET. The app takes the time and sets request = FWCLOCK_DONE. A reset clears both, so a
+ * tool that reads back 0 should write again once the app is up. */
+#define FWCLOCK_SET 0x54455321UL  /* "!SET" */
+#define FWCLOCK_DONE 0x454E4F44UL /* "DONE" */
+
+typedef struct {
+  volatile uint32_t request;
+  volatile uint32_t seconds;
+} fw_clock_t;
+
+/* Defined by an app with a clock; for the others the info block says 0. */
+extern fw_clock_t fw_clock __attribute__((weak));
 
 #endif
