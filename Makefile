@@ -1,5 +1,5 @@
-# Firmware for Pocket Operators. APP picks the program in src/: potest, dtmf or futel.
-# MODEL picks a digit map: PO24, PO16, PO14 or PO12.
+# Firmware for Pocket Operators. APP picks the program in src/: potest, lcdtest, dtmf or futel.
+# MODEL picks a digit map: PO24, PO33, PO16, PO14 or PO12.
 APP ?= potest
 MODEL ?= PO24
 BUILD := build/$(MODEL)/$(APP)
@@ -7,6 +7,7 @@ BUILD := build/$(MODEL)/$(APP)
 # Flash size, from DEVINFO on the units we've had. Firmware stops 52K short of the top, where
 # saved patterns and knob animation live; patstore finds the top from DEVINFO at run time.
 FLASH_KB_PO24 := 256
+FLASH_KB_PO33 := 256
 FLASH_KB := $(or $(FLASH_KB_$(MODEL)),128)
 
 CC := arm-none-eabi-gcc
@@ -28,7 +29,7 @@ LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -L$(BUILD) -
 all: $(BUILD)/$(APP).bin
 
 SOURCES := src/$(APP).c src/board.c src/startup.c src/fwinfo.c
-ifneq ($(APP),potest)
+ifeq ($(filter $(APP),potest lcdtest),)
 SOURCES += src/audio.c
 endif
 ifeq ($(APP),futel)

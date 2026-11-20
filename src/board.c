@@ -333,7 +333,9 @@ uint8_t lcd_digit_glyph(int digit)
 void lcd_time(int hours, int minutes)
 {
   lcd_digits((hours % 10) * 100 + minutes);
-  lcd_cell(0, 4, hours >= 10); /* 1X, the leading 1 */
+#ifdef LEADING_ONE
+  lcd_cell(LEADING_ONE, hours >= 10);
+#endif
 }
 
 void lcd_flush(void)
