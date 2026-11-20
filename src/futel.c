@@ -73,8 +73,8 @@
  * the supply is too low to write safely. Tempo comes from the 32kHz watch crystal. If it
  * won't start, the LCD shows 911 for a moment and tempo falls back to the less accurate LFRCO.
  */
-#ifndef MODEL_PO24
-#error "futel uses the PO-24 LCD map"
+#if !defined(MODEL_PO24) && !defined(MODEL_PO33)
+#error "futel has LCD layouts for the PO-24 and the PO-33 only"
 #endif
 
 #include "audio.h"
@@ -84,7 +84,11 @@
 #include "font_table.h"
 #include "patstore.h"
 #include "pitch_table.h"
+#ifdef MODEL_PO24
 #include "po24_lcd.h"
+#else
+#include "po33_lcd.h"
+#endif
 #include "sine_table.h"
 
 #define STEPS STORE_STEPS
@@ -891,6 +895,10 @@ static void show_time(void)
   lcd_time(hours ? hours : 12, minutes % 60);
   lcd_cell(CELL_AM, hours24 < 12);
   lcd_cell(CELL_PM, hours24 >= 12);
+#ifdef MODEL_PO33
+  lcd_cell(CELL_KO_LEFT, 1); /* both boxers out cold */
+  lcd_cell(CELL_KO_RIGHT, 1);
+#endif
   lcd_flush();
 }
 
@@ -1083,6 +1091,7 @@ static void update_leds(uint32_t held)
   }
 }
 
+#ifdef MODEL_PO24
 /* On B the grid is a ticker tape, scrolling this a column a step. */
 #define TICKER_TEXT "WELCOME TO FUTEL!"
 #define TICKER_GAP 8 /* blank columns between repeats, so it scrolls fully off before coming back */
@@ -1141,10 +1150,12 @@ static void ticker_draw(int now)
     }
   }
 }
+#endif
 
 /* Make the LCD dance. On A, the top two grid rows show the pattern with an inverted playhead and
  * the bottom two bounce when sounds fire; on B the grid is the ticker. The EQ bars bounce too,
- * and characters swap on the beat. */
+ * and characters swap on the beat. The K.O. has no grid: its meter splits between the sides and
+ * its boxers dance instead. */
 static void draw_frame(void)
 {
   int now = step;
@@ -1169,13 +1180,20 @@ static void draw_frame(void)
     lcd_digits(message_ms > 0 ? message_value : sync_mode ? sync_bpm() : bpm);
   }
 
-  lcd_cell(CELL_BK, 1);
-  lcd_cell(CELL_PL, playing);
   static int play_lit;
   if (playing != play_lit) {
     play_lit = playing;
     play_led(playing);
   }
+  /* Each side's little guy shows when it's the one being edited, and flashes while waiting. */
+  int guy[STORE_LAYERS];
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    guy[inst] = sides[inst].waiting ? (now & 1) : instrument == inst;
+  }
+
+#ifdef MODEL_PO24
+  lcd_cell(CELL_BK, 1);
+  lcd_cell(CELL_PL, playing);
   lcd_cell(CELL_RC, write_mode || write_held);
   lcd_cell(CELL_DK, saving);
   lcd_cell(CELL_TP, trim_mode || tape_ms > 0);
@@ -1183,11 +1201,6 @@ static void draw_frame(void)
   lcd_cell(CELL_DC, bpm >= 100 && bpm < 130);
   lcd_cell(CELL_TH, bpm >= 130);
 
-  /* Each side's little guy shows when it's the one being edited, and flashes while waiting. */
-  int guy[STORE_LAYERS];
-  for (int inst = 0; inst < STORE_LAYERS; inst++) {
-    guy[inst] = sides[inst].waiting ? (now & 1) : instrument == inst;
-  }
   lcd_cell(CELL_LH, guy[INSTRUMENT_TONES]);
   lcd_cell(CELL_LB, guy[INSTRUMENT_TONES]);
   lcd_cell(CELL_MA, guy[INSTRUMENT_TONES]);
@@ -1240,6 +1253,58 @@ static void draw_frame(void)
     lcd_cell(CELL_W1, now & 1);
     lcd_cell(CELL_SP, new_sounds != 0);
   }
+#else
+  lcd_cell(CELL_O, 1); /* the disco ball */
+  lcd_cell(CELL_PLAY, playing);
+  lcd_cell(CELL_BUBBLE, write_mode || write_held);
+  lcd_cell(CELL_ARROW, saving);
+  lcd_cell(CELL_HIPHOP, bpm < 100);
+  lcd_cell(CELL_DISCO, bpm >= 100 && bpm < 130);
+  lcd_cell(CELL_TENCHO, bpm >= 130);
+  lcd_cell(CELL_BOXER1, guy[INSTRUMENT_TONES]);
+  lcd_cell(CELL_BOXER4, guy[INSTRUMENT_DRUMS]);
+
+  /* The meter splits: A grows right from IN, B grows left from OUT, 18 bars each at 3dB a bar,
+   * topping out where the PO-24's does. The middle bar stays dark. */
+  static const int32_t meter_steps[18] = { 58, 82, 116, 164, 232, 328, 463, 654, 924, 1305, 1843,
+                                           2603, 3677, 5193, 7336, 10362, 14637, 20675 };
+  for (int i = 0; i < 18; i++) {
+    int a, b;
+    if (mixing) {
+      a = mix_gain[INSTRUMENT_TONES] * 18 + 128 > 256 * i + 256;
+      b = mix_gain[INSTRUMENT_DRUMS] * 18 + 128 > 256 * i + 256;
+    } else {
+      a = peak[INSTRUMENT_TONES] >= meter_steps[i];
+      b = peak[INSTRUMENT_DRUMS] >= meter_steps[i];
+    }
+    lcd_cell(cell_meter[i][0], cell_meter[i][1], a);
+    lcd_cell(cell_meter[36 - i][0], cell_meter[36 - i][1], b);
+  }
+
+  /* The other figures take turns, one a beat, and the first holds still when stopped. */
+  static const uint8_t dancers[][2] = { {CELL_BOXER2}, {CELL_HEAD}, {CELL_HAND}, {CELL_FACE},
+                                        {CELL_BIRD}, {CELL_FACE2} };
+  static int dancer, dance_beat = -1;
+  if (!playing) {
+    dancer = 0;
+    dance_beat = -1;
+  } else if (beat != dance_beat) {
+    if (dance_beat >= 0) {
+      dancer = (dancer + 1) % (int)(sizeof dancers / sizeof dancers[0]);
+    }
+    dance_beat = beat;
+  }
+  lcd_cell(dancers[dancer][0], dancers[dancer][1], 1);
+  if (playing) {
+    lcd_cell(CELL_BANG, new_sounds != 0);
+    if (instrument == INSTRUMENT_TONES) {
+      lcd_cell(CELL_DIZZY, (now & 3) < 2); /* the metronome: a blink on each beat */
+    } else {
+      lcd_cell(CELL_DASH2, beat & 1);
+      lcd_cell(CELL_DASH3, !(beat & 1));
+    }
+  }
+#endif
   lcd_flush();
 }
 
@@ -1689,7 +1754,9 @@ int main(void)
   supply_mv = supply_read_mv();
   set_bpm(bpm);
   rtc_init();
+#ifdef MODEL_PO24
   ticker_init();
+#endif
   clock_init_from_build();
   led_scan_start();
   trigger(0);

@@ -107,7 +107,11 @@ def write_header():
              " * docs/po33_lcd_map.md. */", "#ifndef PO33_LCD_H", "#define PO33_LCD_H", ""]
     for (com, seg), (name, _) in sorted(CELLS.items(), key=lambda kv: kv[1][0]):
         lines.append(f"#define CELL_{name} {com}, {seg}")
-    lines += ["", "#endif", ""]
+    lines += ["", "/* The level meter's bars, left (IN) to right (OUT). */",
+              f"static const uint8_t cell_meter[{len(METER)}][2] = {{"]
+    for i in range(0, len(METER), 8):
+        lines.append("  " + " ".join(f"{{{c},{s}}}," for c, s in METER[i:i + 8]))
+    lines += ["};", "", "#endif", ""]
     with open(os.path.join(ROOT, "src", "po33_lcd.h"), "w") as f:
         f.write("\n".join(lines))
 

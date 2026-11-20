@@ -34,6 +34,9 @@ static const struct { uint8_t com, seg; } digit_map[3][7] = {
   { {3,28}, {2,28}, {1,28}, {0,28}, {1,26}, {3,26}, {2,26} },
 };
 #define LEADING_ONE 0, 4 /* the clock's 1X */
+/* LCD drive: boost level 0-7 and contrast 0-31. See lcd_init. */
+#define LCD_BOOST 0
+#define LCD_CONTRAST 27
 #endif
 
 #ifdef MODEL_PO33
@@ -44,4 +47,8 @@ static const struct { uint8_t com, seg; } digit_map[3][7] = {
   { {3,27}, {2,27}, {1,27}, {0,27}, {1,28}, {3,28}, {2,28} },
 };
 #define LEADING_ONE 0, 1
+/* Full drive: the K.O.'s glass fades at the PO-24 setting whenever neighbouring SEG lines
+ * switch against each other. */
+#define LCD_BOOST 7
+#define LCD_CONTRAST 31
 #endif
