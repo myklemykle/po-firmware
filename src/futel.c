@@ -19,9 +19,10 @@
  *   pattern + write + number
  *                        copy the current pattern there, on the current instrument
  *   sound + number       select a sound
- *   sound + write        the talking clock: announce the time as the Audichron did, with the
- *                        beep on the ten-second mark announced, showing the time until it's
- *                        done. Pressed again, it stops
+ *   sound + write        the talking clock: announce the time as the Audichron did, starting
+ *                        at once, with the pauses between words stretched so the beep lands
+ *                        on the ten-second mark announced. Shows the time until it's done.
+ *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
@@ -1049,7 +1050,8 @@ static uint32_t talk_build(uint32_t at)
   return length;
 }
 
-/* Announce the next ten-second mark there's time to say, starting so the beep lands on it. */
+/* Announce the next ten-second mark there's time to say, starting at once: the gaps between
+ * words stretch evenly so the beep lands on it. */
 static void talk_start(void)
 {
   talk.active = 0;
@@ -1065,7 +1067,17 @@ static void talk_start(void)
       talk.at = at;
       talk.next = 0;
       talk.playing = 0;
-      talk.wait = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
+      uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
+      int gaps = 0;
+      for (int i = 0; i < talk.count - 1; i++) {
+        gaps += talk.gap[i] > 0; /* not inside "seconds BEEP" */
+      }
+      for (int i = 0, k = 0; i < talk.count - 1; i++) {
+        if (talk.gap[i] > 0) {
+          talk.gap[i] += spare / gaps + (k++ < (int)(spare % gaps)); /* every sample shared out */
+        }
+      }
+      talk.wait = 0;
       __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
       talk.active = 1;
       return;
