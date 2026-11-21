@@ -275,8 +275,8 @@ static volatile int supply_mv;
  * audio_render clears active when the last word has played. */
 #define TALK_WORDS 14
 /* The longest a pause between words stretches to; the rest of the time to spare goes before the
- * beep. A variable, so it can be tried out with the Pocket Integrator's powrite. */
-volatile uint32_t talk_gap_max_ms = 300;
+ * beep. */
+#define TALK_GAP_MAX_MS 1000
 #define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
 #define TALK_SHIFT 2 /* from full scale down to a drum voice's level */
 static struct {
@@ -1057,7 +1057,7 @@ static uint32_t talk_build(uint32_t at)
 }
 
 /* Announce the next ten-second mark there's time to say, starting at once: the pauses between
- * words stretch evenly, up to talk_gap_max_ms, and the one before the beep takes the rest, so the
+ * words stretch evenly, up to TALK_GAP_MAX_MS, and the one before the beep takes the rest, so the
  * beep lands on it. */
 static void talk_start(void)
 {
@@ -1076,7 +1076,7 @@ static void talk_start(void)
       talk.playing = 0;
       uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
       uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
-      uint32_t cap = (uint32_t)((uint64_t)talk_gap_max_ms * SAMPLE_RATE / 1000);
+      uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
       uint32_t share = spare / gaps, left = spare;
       for (uint32_t i = 0; i + 1 < gaps; i++) {
         uint32_t add = talk.gap[i] + share > cap ? (cap > talk.gap[i] ? cap - talk.gap[i] : 0) : share;
