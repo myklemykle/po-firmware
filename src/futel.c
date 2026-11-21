@@ -22,7 +22,7 @@
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
  *                        on the ten-second mark announced: each up to a cap, the rest before
- *                        the beep. Shows the time until it's done.
+ *                        the beep. Shows the time until a second after the beep.
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
@@ -277,6 +277,8 @@ static volatile int supply_mv;
 /* The longest a pause between words stretches to; the rest of the time to spare goes before the
  * beep. */
 #define TALK_GAP_MAX_MS 1000
+#define TALK_SHOW_MS 1000 /* the time stays on the LCD this long after the beep */
+static int talk_show_ms;
 #define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
 #define TALK_SHIFT 2 /* from full scale down to a drum voice's level */
 static struct {
@@ -1366,7 +1368,7 @@ static void draw_frame(void)
   lcd_clear();
   if (message_ms > 0 && message_sync >= 0) {
     lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
-  } else if (message_ms <= 0 && talk.active) {
+  } else if (message_ms <= 0 && talk_show_ms > 0) {
     int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
     lcd_time(hours ? hours : 12, minutes % 60);
     lcd_cell(CELL_AM, hours24 < 12);
@@ -2010,6 +2012,7 @@ int main(void)
       write_used = 1;
       if (talk.active) {
         talk.active = 0;
+        talk_show_ms = 0;
       } else {
         talk_start();
       }
@@ -2205,6 +2208,11 @@ int main(void)
     }
     if (tape_ms > 0) {
       tape_ms--;
+    }
+    if (talk.active) {
+      talk_show_ms = TALK_SHOW_MS;
+    } else if (talk_show_ms > 0) {
+      talk_show_ms--;
     }
     if (++frame_ms >= FRAME_MS) {
       frame_ms = 0;
