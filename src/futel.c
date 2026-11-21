@@ -19,6 +19,11 @@
  *   pattern + write + number
  *                        copy the current pattern there, on the current instrument
  *   sound + number       select a sound
+ *   sound + write        the talking clock: announce the time as the Audichron did, starting
+ *                        at once, with the pauses between words stretched so the beep lands
+ *                        on the ten-second mark announced: each up to a cap, the rest before
+ *                        the beep. Shows the time until a second after the beep.
+ *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
@@ -91,6 +96,7 @@
 #include "po33_lcd.h"
 #endif
 #include "sine_table.h"
+#include "time_voice.h"
 
 #define STEPS STORE_STEPS
 #define PATTERNS STORE_PATTERNS
@@ -264,6 +270,32 @@ static int saving;
 static int write_held;
 static volatile int supply_mv;
 
+/* The talking clock: a list of words that audio_render plays in turn, after a wait timed so the
+ * beep at the end falls on the time announced. talk_start fills it in and sets active last;
+ * audio_render clears active when the last word has played. */
+#define TALK_WORDS 14
+/* The longest a pause between words stretches to; the rest of the time to spare goes before the
+ * beep. */
+#define TALK_GAP_MAX_MS 1000
+#define TALK_SHOW_MS 1000 /* the time stays on the LCD this long after the beep */
+static int talk_show_ms;
+#define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
+#define TALK_SHIFT 2 /* from full scale down to a drum voice's level */
+static struct {
+  volatile int active;
+  uint8_t word[TALK_WORDS];
+  uint32_t gap[TALK_WORDS]; /* output samples of silence after each */
+  int count, next;
+  uint32_t wait;               /* output samples of silence before the next word */
+  int playing;                 /* a word is under way */
+  const uint8_t *data;
+  uint32_t length, pos;        /* the word's length in source samples; where we are, in Q16 */
+  uint32_t decoded;            /* source samples decoded so far */
+  int32_t predictor, index;    /* ADPCM state */
+  int32_t before, after;       /* the source samples either side of pos */
+  uint32_t at;                 /* the time announced, in seconds since midnight */
+} talk;
+
 /* Where playback is, in animation points and 1/256ths towards the next. Swing stretches steps,
  * so this uses the current step's actual length. Called with audio's interrupt level or masked. */
 static int position(int *fraction)
@@ -381,6 +413,76 @@ static int length_percent(int value, int inst, int s)
   return (inst == INSTRUMENT_DRUMS && percent > 100) ? 100 : percent;
 }
 
+/* A word's length in output samples: as long as talk_render takes over it. */
+static uint32_t talk_samples(int word)
+{
+  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + TALK_STEP - 1) / TALK_STEP;
+}
+
+static int32_t talk_decode(void)
+{
+  uint8_t byte = talk.data[talk.decoded >> 1];
+  int code = talk.decoded & 1 ? byte >> 4 : byte & 15;
+  int32_t step = tv_step[talk.index], delta = step >> 3;
+
+  talk.decoded++;
+  if (code & 4) {
+    delta += step;
+  }
+  if (code & 2) {
+    delta += step >> 1;
+  }
+  if (code & 1) {
+    delta += step >> 2;
+  }
+  talk.predictor += code & 8 ? -delta : delta;
+  talk.predictor = talk.predictor > 32767 ? 32767 : (talk.predictor < -32768 ? -32768 : talk.predictor);
+  talk.index += tv_index[code & 7];
+  talk.index = talk.index > 88 ? 88 : (talk.index < 0 ? 0 : talk.index);
+  return talk.predictor;
+}
+
+/* The talking clock's next output sample, from audio_render. */
+static int32_t talk_render(void)
+{
+  if (!talk.active) {
+    return 0;
+  }
+  if (talk.wait > 0) {
+    talk.wait--;
+    return 0;
+  }
+  if (!talk.playing) {
+    if (talk.next >= talk.count) {
+      talk.active = 0;
+      return 0;
+    }
+    int word = talk.word[talk.next];
+    talk.data = tv_data + tv_clip[word].offset;
+    talk.length = tv_clip[word].samples;
+    talk.pos = 0;
+    talk.decoded = 0;
+    talk.predictor = talk.index = 0;
+    talk.before = talk_decode();
+    talk.after = talk_decode();
+    talk.playing = 1;
+  }
+  uint32_t at = talk.pos >> 16;
+  while (talk.decoded < at + 2 && talk.decoded < talk.length) {
+    talk.before = talk.after;
+    talk.after = talk_decode();
+  }
+  int32_t frac = (int32_t)((talk.pos >> 8) & 0xff);
+  int32_t out = talk.before + (((talk.after - talk.before) * frac) >> 8);
+  talk.pos += TALK_STEP;
+  if ((talk.pos >> 16) + 1 >= talk.length) {
+    talk.playing = 0;
+    talk.wait = talk.gap[talk.next];
+    talk.next++;
+  }
+  return out >> TALK_SHIFT;
+}
+
 int16_t audio_render(void)
 {
   static int control;
@@ -447,6 +549,7 @@ int16_t audio_render(void)
     peak[inst] = level > peak[inst] ? level : peak[inst] - (peak[inst] >> PEAK_DECAY_SHIFT) - (peak[inst] > 0);
     mix += part[inst];
   }
+  mix += talk_render();
   return (int16_t)(mix > 32767 ? 32767 : (mix < -32768 ? -32768 : mix));
 }
 
@@ -912,6 +1015,85 @@ static void show_time(void)
   lcd_flush();
 }
 
+/* The words for a time, as the Audichron said it: "At the tone, the time will be twelve oh five
+ * and thirty seconds", then the beep. Hours and the tens before a digit rise; the minutes' last
+ * word falls. Returns how long they take up to the start of the beep, in output samples. */
+static uint32_t talk_build(uint32_t at)
+{
+  int hours = (int)(at / 3600 % 12), minutes = (int)(at / 60 % 60), seconds = (int)(at % 60);
+  uint32_t gap = TV_GAP_SAMPLES * SAMPLE_RATE / TV_RATE, length = 0;
+
+  talk.count = 0;
+#define SAY(w, after) (talk.word[talk.count] = (uint8_t)(w), talk.gap[talk.count++] = (after))
+  SAY(TV_AT_THE_TONE, gap);
+  SAY(TV_THE_TIME, gap);
+  SAY(TV_WILL_BE, gap);
+  SAY(tv_neutral[hours ? hours : 12], gap);
+  if (minutes == 0) {
+    SAY(TV_N0, gap); /* until there's an "o'clock" */
+    SAY(TV_F0, gap);
+  } else if (minutes < 10) {
+    SAY(TV_N0, gap); /* "oh" */
+    SAY(tv_falling[minutes], gap);
+  } else if (minutes < 20 || minutes % 10 == 0) {
+    SAY(tv_falling[minutes], gap);
+  } else {
+    SAY(tv_neutral[minutes - minutes % 10], gap);
+    SAY(tv_falling[minutes % 10], gap);
+  }
+  if (seconds == 0) {
+    SAY(TV_N0, gap); /* until there's an "exactly" */
+    SAY(TV_F0, gap);
+  } else {
+    SAY(TV_AND, gap);
+    SAY(tv_neutral[seconds], gap);
+    SAY(TV_SECONDS, gap);
+  }
+#undef SAY
+  for (int i = 0; i < talk.count; i++) {
+    length += talk_samples(talk.word[i]) + talk.gap[i];
+  }
+  talk.word[talk.count] = TV_BEEP;
+  talk.gap[talk.count++] = 0;
+  return length;
+}
+
+/* Announce the next ten-second mark there's time to say, starting at once: the pauses between
+ * words stretch evenly, up to TALK_GAP_MAX_MS, and the one before the beep takes the rest, so the
+ * beep lands on it. */
+static void talk_start(void)
+{
+  talk.active = 0;
+  clock_update();
+  uint32_t now = clock_seconds, into = now % 10 * LF_HZ + clock_ticks; /* RTC ticks into this ten */
+
+  for (uint32_t tens = 1;; tens++) {
+    uint32_t at = (now - now % 10 + 10 * tens) % 86400U;
+    uint32_t length = talk_build(at);
+    uint32_t length_ticks = (uint32_t)((uint64_t)length * LF_HZ / SAMPLE_RATE);
+    uint32_t mark = tens * 10 * LF_HZ;
+    if (mark >= into + length_ticks) {
+      talk.at = at;
+      talk.next = 0;
+      talk.playing = 0;
+      uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
+      uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
+      uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
+      uint32_t share = spare / gaps, left = spare;
+      for (uint32_t i = 0; i + 1 < gaps; i++) {
+        uint32_t add = talk.gap[i] + share > cap ? (cap > talk.gap[i] ? cap - talk.gap[i] : 0) : share;
+        talk.gap[i] += add;
+        left -= add;
+      }
+      talk.gap[gaps - 1] += left; /* before the beep */
+      talk.wait = 0;
+      __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
+      talk.active = 1;
+      return;
+    }
+  }
+}
+
 static int message_sync = -1; /* showing SY<n> instead of a number */
 
 static void show_message(int value)
@@ -1186,6 +1368,11 @@ static void draw_frame(void)
   lcd_clear();
   if (message_ms > 0 && message_sync >= 0) {
     lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
+  } else if (message_ms <= 0 && talk_show_ms > 0) {
+    int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
+    lcd_time(hours ? hours : 12, minutes % 60);
+    lcd_cell(CELL_AM, hours24 < 12);
+    lcd_cell(CELL_PM, hours24 >= 12);
   } else {
     lcd_digits(message_ms > 0 ? message_value : sync_mode ? sync_bpm() : bpm);
   }
@@ -1775,7 +1962,7 @@ int main(void)
     uint32_t keys = keys_read();
     clock_update();
     static int idle_ms;
-    if (keys || playing) {
+    if (keys || playing || talk.active) {
       idle_ms = 0;
     } else if (++idle_ms >= SLEEP_MS) {
       sleep_until_key();
@@ -1818,6 +2005,17 @@ int main(void)
     }
     if (pressed & KEY_WRITE) {
       write_used = (keys & KEY_PATTERN) != 0; /* about to copy */
+    }
+    /* Sound + write: the talking clock, or stop it if it's already going. */
+    if ((pressed & (KEY_SOUND | KEY_WRITE)) && (keys & KEY_SOUND) && (keys & KEY_WRITE)
+        && !(keys & (KEY_PATTERN | KEY_SOLO))) {
+      write_used = 1;
+      if (talk.active) {
+        talk.active = 0;
+        talk_show_ms = 0;
+      } else {
+        talk_start();
+      }
     }
     if ((pressed & (KEY_SOLO | KEY_WRITE)) && (keys & KEY_SOLO) && (keys & KEY_WRITE)) {
       erase_pattern(cur.pattern);
@@ -1999,7 +2197,7 @@ int main(void)
       record_knob_disarm();
     }
 
-    if (save_wanted && !playing && all_silent()) {
+    if (save_wanted && !playing && all_silent() && !talk.active) { /* saving stalls audio */
       save_wanted = 0;
       save_changes();
     }
@@ -2010,6 +2208,11 @@ int main(void)
     }
     if (tape_ms > 0) {
       tape_ms--;
+    }
+    if (talk.active) {
+      talk_show_ms = TALK_SHOW_MS;
+    } else if (talk_show_ms > 0) {
+      talk_show_ms--;
     }
     if (++frame_ms >= FRAME_MS) {
       frame_ms = 0;
