@@ -6,7 +6,6 @@
 
 Each clip is decoded with ffmpeg to 8kHz mono, trimmed of silence at both ends, brought to a
 common loudness and stored as 4-bit IMA ADPCM, half the size of the 8-bit PCM the drum kit uses.
-"secondsBEEP" is split where the beep starts, so the beep can be placed on its own.
 
 Numbers come in two inflections: neutral (rising, the files ending in _ and the "Neutral
 Inflection" digits) and falling (the rest). tv_neutral[n] and tv_falling[n] give the clip for the
@@ -33,7 +32,6 @@ FADE = 0.004  # seconds of fade at each trimmed end, so cuts don't click
 TARGET_RMS = 0.16  # of full scale, over the sounding part
 PEAK_MAX = 0.97
 GAP = 0.04  # seconds of silence between words: futel's TV_GAP_SAMPLES
-BEEP_PAUSE = 0.15  # before the beep when there's no "seconds" clip, whose pause is built in
 
 STEP_TABLE = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -82,24 +80,6 @@ def normalize(x):
     peak = max(abs(v) for v in x)
     gain = min(TARGET_RMS / rms, PEAK_MAX / peak)
     return [v * gain for v in x]
-
-
-def split_beep(x):
-    """Where the beep starts: the last run of sound, after a gap of at least 60ms."""
-    w = int(0.01 * RATE)
-    env = [max(abs(v) for v in x[i:i + w]) for i in range(0, len(x) - w, w)]
-    gap_needed = 6
-    quiet = 0
-    onset = None
-    for k, e in enumerate(env):
-        if e < SILENCE * 3:
-            quiet += 1
-        else:
-            if quiet >= gap_needed:
-                onset = k
-            quiet = 0
-    assert onset, "no beep found after a gap in secondsBEEP"
-    return onset * w
 
 
 def adpcm(x):
@@ -158,7 +138,8 @@ def adpcm_decode(data, n):
 
 
 def sequence(names, neutral, falling, hours, minutes, seconds):
-    """The words for a time, as (clip, seconds of silence after): futel's talk_build."""
+    """The words for a time, as (clip, seconds of silence after), at the shortest: futel's
+    talk_build. futel then stretches the gaps to land the beep on its ten-second mark."""
     n = lambda v: names[neutral[v]]
     f = lambda v: names[falling[v]]
     words = ["INTRO", n(hours % 12 or 12)]
@@ -172,9 +153,9 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
         words += [n(minutes - minutes % 10), f(minutes % 10)]
     out = [(w, GAP) for w in words]
     if seconds == 0:
-        out += [("N0", GAP), ("F0", BEEP_PAUSE), ("BEEP", 0)]  # until there's an "exactly"
+        out += [("N0", GAP), ("F0", GAP), ("BEEP", 0)]  # until there's an "exactly"
     else:
-        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", 0), ("BEEP", 0)]
+        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", GAP), ("BEEP", 0)]
     return out
 
 
@@ -187,10 +168,8 @@ def main():
 
     add("INTRO", trim(decode(find("atthetonethetimewillbe.wav"))))
     add("AND", trim(decode(find("and.wav"))))
-    sb = trim(decode(find("secondsBEEP.wav")))
-    at = split_beep(sb)
-    add("SECONDS", sb[:at])
-    add("BEEP", trim(sb[at:]))
+    add("SECONDS", trim(decode(find("seconds.wav"))))
+    add("BEEP", trim(decode(find("BEEP.wav"))))
 
     neutral, falling = {}, {}
     for d in range(10):
@@ -233,7 +212,6 @@ def main():
         f"#define TV_RATE {RATE}",
         "#define TV_NONE 0xFF",
         f"#define TV_GAP_SAMPLES {int(GAP * RATE)} /* between words */",
-        f"#define TV_BEEP_PAUSE_SAMPLES {int(BEEP_PAUSE * RATE)} /* before a beep with no \"seconds\" */",
         f"#define TV_CLIPS {len(clips)}",
         "enum {",
     ]

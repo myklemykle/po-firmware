@@ -1035,11 +1035,11 @@ static uint32_t talk_build(uint32_t at)
   }
   if (seconds == 0) {
     SAY(TV_N0, gap); /* until there's an "exactly" */
-    SAY(TV_F0, TV_BEEP_PAUSE_SAMPLES * SAMPLE_RATE / TV_RATE);
+    SAY(TV_F0, gap);
   } else {
     SAY(TV_AND, gap);
     SAY(tv_neutral[seconds], gap);
-    SAY(TV_SECONDS, 0); /* its pause before the beep is in the recording */
+    SAY(TV_SECONDS, gap);
   }
 #undef SAY
   for (int i = 0; i < talk.count; i++) {
@@ -1068,14 +1068,9 @@ static void talk_start(void)
       talk.next = 0;
       talk.playing = 0;
       uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
-      int gaps = 0;
-      for (int i = 0; i < talk.count - 1; i++) {
-        gaps += talk.gap[i] > 0; /* not inside "seconds BEEP" */
-      }
-      for (int i = 0, k = 0; i < talk.count - 1; i++) {
-        if (talk.gap[i] > 0) {
-          talk.gap[i] += spare / gaps + (k++ < (int)(spare % gaps)); /* every sample shared out */
-        }
+      uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
+      for (uint32_t i = 0; i < gaps; i++) {
+        talk.gap[i] += spare / gaps + (i < spare % gaps); /* every sample shared out */
       }
       talk.wait = 0;
       __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
