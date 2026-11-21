@@ -142,7 +142,7 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
     talk_build. futel then stretches the gaps to land the beep on its ten-second mark."""
     n = lambda v: names[neutral[v]]
     f = lambda v: names[falling[v]]
-    words = ["INTRO", n(hours % 12 or 12)]
+    words = ["AT_THE_TONE", "THE_TIME", "WILL_BE", n(hours % 12 or 12)]
     if minutes == 0:
         words += ["N0", "F0"]  # until there's an "o'clock"
     elif minutes < 10:
@@ -166,7 +166,9 @@ def main():
         clips.append((name, normalize(x)))
         return len(clips) - 1
 
-    add("INTRO", trim(decode(find("atthetonethetimewillbe.wav"))))
+    add("AT_THE_TONE", trim(decode(find("at the tone.wav"))))
+    add("THE_TIME", trim(decode(find("the time.wav"))))
+    add("WILL_BE", trim(decode(find("will be.wav"))))
     add("AND", trim(decode(find("and.wav"))))
     add("SECONDS", trim(decode(find("seconds.wav"))))
     add("BEEP", trim(decode(find("BEEP.wav"))))

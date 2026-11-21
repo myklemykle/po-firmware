@@ -21,7 +21,8 @@
  *   sound + number       select a sound
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
- *                        on the ten-second mark announced. Shows the time until it's done.
+ *                        on the ten-second mark announced: each up to a cap, the rest before
+ *                        the beep. Shows the time until it's done.
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
@@ -272,7 +273,10 @@ static volatile int supply_mv;
 /* The talking clock: a list of words that audio_render plays in turn, after a wait timed so the
  * beep at the end falls on the time announced. talk_start fills it in and sets active last;
  * audio_render clears active when the last word has played. */
-#define TALK_WORDS 12
+#define TALK_WORDS 14
+/* The longest a pause between words stretches to; the rest of the time to spare goes before the
+ * beep. A variable, so it can be tried out with the Pocket Integrator's powrite. */
+volatile uint32_t talk_gap_max_ms = 300;
 #define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
 #define TALK_SHIFT 2 /* from full scale down to a drum voice's level */
 static struct {
@@ -1019,7 +1023,9 @@ static uint32_t talk_build(uint32_t at)
 
   talk.count = 0;
 #define SAY(w, after) (talk.word[talk.count] = (uint8_t)(w), talk.gap[talk.count++] = (after))
-  SAY(TV_INTRO, gap);
+  SAY(TV_AT_THE_TONE, gap);
+  SAY(TV_THE_TIME, gap);
+  SAY(TV_WILL_BE, gap);
   SAY(tv_neutral[hours ? hours : 12], gap);
   if (minutes == 0) {
     SAY(TV_N0, gap); /* until there's an "o'clock" */
@@ -1050,8 +1056,9 @@ static uint32_t talk_build(uint32_t at)
   return length;
 }
 
-/* Announce the next ten-second mark there's time to say, starting at once: the gaps between
- * words stretch evenly so the beep lands on it. */
+/* Announce the next ten-second mark there's time to say, starting at once: the pauses between
+ * words stretch evenly, up to talk_gap_max_ms, and the one before the beep takes the rest, so the
+ * beep lands on it. */
 static void talk_start(void)
 {
   talk.active = 0;
@@ -1069,9 +1076,14 @@ static void talk_start(void)
       talk.playing = 0;
       uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
       uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
-      for (uint32_t i = 0; i < gaps; i++) {
-        talk.gap[i] += spare / gaps + (i < spare % gaps); /* every sample shared out */
+      uint32_t cap = (uint32_t)((uint64_t)talk_gap_max_ms * SAMPLE_RATE / 1000);
+      uint32_t share = spare / gaps, left = spare;
+      for (uint32_t i = 0; i + 1 < gaps; i++) {
+        uint32_t add = talk.gap[i] + share > cap ? (cap > talk.gap[i] ? cap - talk.gap[i] : 0) : share;
+        talk.gap[i] += add;
+        left -= add;
       }
+      talk.gap[gaps - 1] += left; /* before the beep */
       talk.wait = 0;
       __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
       talk.active = 1;
