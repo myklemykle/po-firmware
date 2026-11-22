@@ -9,7 +9,8 @@
  * Records are one word each: value (16 bits), pattern (4), step (4), CRC-8 of those. A record
  * cut short by power loss fails its CRC and is skipped. A setting uses the pattern and step
  * fields for its number, low bits in the pattern field. The CRC seed tells settings and each
- * layer's patterns apart.
+ * layer's patterns apart. Effects tracks have their own seeds, with four steps to a record and
+ * the step field numbering the record; firmware from before them skips their records.
  *
  * A log page is two flash pages, so a full snapshot of every layer and setting fits in one.
  * Logs from before layers used single flash pages and one layer; they still load, and the
@@ -30,6 +31,7 @@
 #define FLASH_TIMEOUT 400000
 
 static const uint32_t pattern_crc_seed[STORE_LAYERS] = { 0, 0x5A };
+static const uint32_t fx_crc_seed[STORE_LAYERS] = { 0x3C, 0xC3 };
 #define SETTING_CRC_SEED 0xA5
 
 #define RAMFUNC __attribute__((section(".ramfunc"), long_call, noinline))
@@ -195,6 +197,12 @@ static uint32_t replay(const uint32_t *p, uint32_t words)
         saved.patterns[layer][field][step] = value;
         break;
       }
+      if (record_crc(body, fx_crc_seed[layer]) == crc) {
+        if (step < STORE_FX_GROUPS) {
+          saved.fx[layer][field][step] = value;
+        }
+        break;
+      }
     }
   }
   return word;
@@ -233,6 +241,13 @@ static int count_changes(const store_t *store)
   }
   for (int i = 0; i < STORE_SETTINGS; i++) {
     changes += store->settings[i] != saved.settings[i];
+  }
+  for (int l = 0; l < STORE_LAYERS; l++) {
+    for (int i = 0; i < STORE_PATTERNS; i++) {
+      for (int g = 0; g < STORE_FX_GROUPS; g++) {
+        changes += store->fx[l][i][g] != saved.fx[l][i][g];
+      }
+    }
   }
   return changes;
 }
@@ -277,6 +292,16 @@ static int start_new_page(const store_t *store)
       return -1;
     }
   }
+  for (int l = 0; l < STORE_LAYERS; l++) {
+    for (int i = 0; i < STORE_PATTERNS; i++) {
+      for (int g = 0; g < STORE_FX_GROUPS; g++) {
+        uint16_t value = store->fx[l][i][g];
+        if (value != 0 && put(p, make_record(i, g, value, fx_crc_seed[l]))) {
+          return -1;
+        }
+      }
+    }
+  }
   if (write_checked(&p[1], sequence) || write_checked(&p[0], PAGE_MAGIC)) {
     return -1;
   }
@@ -303,6 +328,16 @@ static int append_changes(const store_t *store)
     uint16_t value = store->settings[i];
     if (value != saved.settings[i] && put(p, make_record(i & 0xf, i >> 4, value, SETTING_CRC_SEED))) {
       return -1;
+    }
+  }
+  for (int l = 0; l < STORE_LAYERS; l++) {
+    for (int i = 0; i < STORE_PATTERNS; i++) {
+      for (int g = 0; g < STORE_FX_GROUPS; g++) {
+        uint16_t value = store->fx[l][i][g];
+        if (value != saved.fx[l][i][g] && put(p, make_record(i, g, value, fx_crc_seed[l]))) {
+          return -1;
+        }
+      }
     }
   }
   return 0;

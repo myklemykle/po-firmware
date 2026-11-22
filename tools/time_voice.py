@@ -183,7 +183,7 @@ def main():
         neutral[d] = add(f"N{d}", trim(decode(find(f"{d} Neutral Inflection*"))))
         if d:  # no number ends in a falling "oh"
             falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
-    for n in (10, 11, 12, 20, 30, 40, 50):
+    for n in (10, 11, 12, 13, 15, 20, 30, 40, 50):  # 13 and 15 for futel's spoken-number effect
         neutral[n] = add(f"N{n}", trim(decode(find(f"{n}_.mp3"))))
     for n in list(range(10, 20)) + [20, 30, 40, 50]:
         falling[n] = add(f"F{n}", trim(decode(find(f"{n}.mp3"))))

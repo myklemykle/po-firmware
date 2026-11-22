@@ -8,10 +8,12 @@
 #define STORE_PATTERNS 16
 #define STORE_STEPS 16
 #define STORE_SETTINGS 149 /* the program decides what these mean; up to 256 */
+#define STORE_FX_GROUPS (STORE_STEPS / 4) /* an effects track packs four steps a word, 4 bits each */
 
 typedef struct {
   uint16_t patterns[STORE_LAYERS][STORE_PATTERNS][STORE_STEPS];
   uint16_t settings[STORE_SETTINGS];
+  uint16_t fx[STORE_LAYERS][STORE_PATTERNS][STORE_FX_GROUPS]; /* step n in bits 4(n%4) of word n/4 */
 } store_t;
 
 /* At boot: fill this from flash. Anything never saved reads as zero. Returns 1 if it came from a
