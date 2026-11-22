@@ -22,7 +22,9 @@
  *   fx + number          play that effect on the current side while held, over its effects
  *                        track; fx + 16 plays none. In write mode or holding write, while
  *                        playing, it records onto each step it's held over, 16 clearing them.
- *                        Effects on B: 1 has each key say its number instead of its sample.
+ *                        Effects on B: 1 has each key say its number instead of its sample,
+ *                        2 a phrase (17, 18, 19, 20, 30, 40, 50, "exactly", "dial 1",
+ *                        "hang up", "try again", "party time"; keys 13-16 play as usual).
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -364,6 +366,7 @@ static struct {
  * that passes, 16 clearing them. What each effect does depends on the instrument. */
 #define FX_OFF 16 /* the key that means no effect */
 #define FX_SPEAK 1 /* B: each key says its number instead of playing its sample */
+#define FX_PHRASE 2 /* B: each key says a phrase from tv_fx[1], where it has one */
 static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
 static int live_fx_key = -1;
 
@@ -684,9 +687,9 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
 static void start_voice_on(int inst, int s, int held)
 {
   int clip = -1;
-  if (inst == INSTRUMENT_DRUMS && fx_now(inst) == FX_SPEAK) {
-    int n = s + 1; /* key 1 says "one": odd numbers rise, even ones fall */
-    clip = n % 2 ? tv_neutral[n] : tv_falling[n];
+  int fx = fx_now(inst);
+  if (inst == INSTRUMENT_DRUMS && (fx == FX_SPEAK || fx == FX_PHRASE) && tv_fx[fx - 1][s] != TV_NONE) {
+    clip = tv_fx[fx - 1][s]; /* FX_SPEAK: key 1 says "one" */
   }
   start_voice_at(inst, s, held, 0, region_start[s], region_end[s], clip);
 }

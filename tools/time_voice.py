@@ -24,6 +24,7 @@ import sys
 RATE = 8000
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "samples", "time pieces")
+SAMPLES = os.path.join(HERE, "..", "samples")
 OUT = os.path.join(HERE, "..", "src", "time_voice.h")
 
 SILENCE = 0.02  # of full scale: below this counts as silence when trimming
@@ -63,6 +64,13 @@ def find(pattern):
     assert len(hits) == 1, f"{pattern}: {len(hits)} matches in {SRC}"
     USED.add(os.path.basename(hits[0]))
     return hits[0]
+
+
+def excerpt(name, start, end):
+    """Part of a longer recording in samples/, from start to end seconds."""
+    USED.add(name)
+    x = decode(os.path.join(SAMPLES, name))
+    return x[int(start * RATE):int(end * RATE)]
 
 
 def trim(x, keep_end=False):
@@ -176,17 +184,30 @@ def main():
     add("AND", trim(decode(find("and.wav"))))
     add("SECONDS", trim(decode(find("seconds.wav"))))
     add("OCLOCK", trim(decode(find("o'clock.wav"))))
-    add("EXACTLY", trim(decode(find("exactly.wav"))))
+    exactly = add("EXACTLY", trim(decode(find("exactly.wav"))))
 
     neutral, falling = {}, {}
     for d in range(10):
         neutral[d] = add(f"N{d}", trim(decode(find(f"{d} Neutral Inflection*"))))
         if d:  # no number ends in a falling "oh"
             falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
-    for n in (10, 11, 12, 13, 15, 20, 30, 40, 50):  # 13 and 15 for futel's spoken-number effect
+    for n in (10, 11, 12, 20, 30, 40, 50):
         neutral[n] = add(f"N{n}", trim(decode(find(f"{n}_.mp3"))))
     for n in list(range(10, 20)) + [20, 30, 40, 50]:
         falling[n] = add(f"F{n}", trim(decode(find(f"{n}.mp3"))))
+
+    # futel's effects 1 and 2 on B: the clip each key says instead of its sample. 1: the key's
+    # number, odd ones rising where there's a rising recording.
+    phrases = [
+        add("DIAL1", trim(decode(find("dial 1.wav")))),
+        add("HANGUP", trim(excerpt("please hang up and try again.wav", 0.27, 0.62))),
+        add("TRYAGAIN", trim(excerpt("please hang up and try again.wav", 0.78, 1.60))),
+        add("PARTY", trim(decode(find("partytime.wav")))),
+    ]
+    fx = [[neutral.get(n) if n % 2 and n in neutral else falling[n] for n in range(1, 17)],
+          [falling[n] for n in (17, 18, 19, 20, 30, 40, 50)] + [exactly]
+          + phrases]
+    fx[1] += [None] * (16 - len(fx[1]))
 
     data, lines = bytearray(), []
     offsets = []
@@ -243,6 +264,11 @@ def main():
         for i in range(0, 51, 10):
             lines.append("\t" + " ".join(f"{v}," for v in row[i:i + 10]))
         lines += ["};", ""]
+    lines.append("/* What each key says under futel's effects 1 and 2, or TV_NONE. */")
+    lines.append("static const uint8_t tv_fx[2][16] = {")
+    for row in fx:
+        lines.append("\t{ " + " ".join(f"{'TV_NONE' if v is None else v}," for v in row) + " },")
+    lines += ["};", ""]
     lines.append("static const int16_t tv_step[89] = {")
     for i in range(0, 89, 12):
         lines.append("\t" + " ".join(f"{v}," for v in STEP_TABLE[i:i + 12]))
