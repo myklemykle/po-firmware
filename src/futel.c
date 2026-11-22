@@ -1049,8 +1049,7 @@ static uint32_t talk_build(uint32_t at)
   SAY(TV_INTRO, gap);
   SAY(tv_neutral[hours ? hours : 12], gap);
   if (minutes == 0) {
-    SAY(TV_N0, gap); /* until there's an "o'clock" */
-    SAY(TV_F0, gap);
+    SAY(TV_OCLOCK, gap);
   } else if (minutes < 10) {
     SAY(TV_N0, gap); /* "oh" */
     SAY(tv_falling[minutes], gap);
@@ -1061,8 +1060,7 @@ static uint32_t talk_build(uint32_t at)
     SAY(tv_falling[minutes % 10], gap);
   }
   if (seconds == 0) {
-    SAY(TV_N0, gap); /* until there's an "exactly" */
-    SAY(TV_F0, gap);
+    SAY(TV_EXACTLY, gap);
   } else {
     talk.fixed |= (uint16_t)(1U << talk.count);
     SAY(TV_AND, talk_samples(TV_AND, TALK_STEP) / 2); /* a short catch before the seconds */

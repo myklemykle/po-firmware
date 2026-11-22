@@ -146,7 +146,7 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
     f = lambda v: names[falling[v]]
     words = ["INTRO", n(hours % 12 or 12)]
     if minutes == 0:
-        words += ["N0", "F0"]  # until there's an "o'clock"
+        words += ["OCLOCK"]
     elif minutes < 10:
         words += ["N0", f(minutes)]  # "oh"
     elif minutes < 20 or minutes % 10 == 0:
@@ -155,7 +155,7 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
         words += [n(minutes - minutes % 10), f(minutes % 10)]
     out = [(w, GAP) for w in words]
     if seconds == 0:
-        out += [("N0", GAP), ("F0", GAP)]  # until there's an "exactly"
+        out += [("EXACTLY", GAP)]
     else:
         out += [("AND", "half"), (n(seconds), GAP), ("SECONDS", GAP)]
     return out
@@ -171,6 +171,8 @@ def main():
     add("INTRO", trim(decode(find("atthetonethetimewillbe.wav"))))
     add("AND", trim(decode(find("and.wav"))))
     add("SECONDS", trim(decode(find("seconds.wav"))))
+    add("OCLOCK", trim(decode(find("o'clock.wav"))))
+    add("EXACTLY", trim(decode(find("exactly.wav"))))
 
     neutral, falling = {}, {}
     for d in range(10):
