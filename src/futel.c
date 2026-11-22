@@ -21,8 +21,9 @@
  *   sound + number       select a sound
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
- *                        on the ten-second mark announced: each up to a cap, the rest before
- *                        the beep. Shows the time until a second after the beep.
+ *                        on the ten-second mark announced, up to a second each, then the
+ *                        words slowed to fill the rest. The beep is three DTMF keys at once.
+ *                        Shows the time until a second after the beep.
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
@@ -270,13 +271,14 @@ static int saving;
 static int write_held;
 static volatile int supply_mv;
 
-/* The talking clock: a list of words that audio_render plays in turn, after a wait timed so the
- * beep at the end falls on the time announced. talk_start fills it in and sets active last;
- * audio_render clears active when the last word has played. */
-#define TALK_WORDS 14
-/* The longest a pause between words stretches to; the rest of the time to spare goes before the
- * beep. */
+/* The talking clock: a list of words that audio_render plays in turn, then the beep, timed so the
+ * beep falls on the time announced. talk_start fills it in and sets active last; audio_render
+ * clears active when the beep is done. */
+#define TALK_WORDS 12
+/* The longest a pause between words stretches to; past that, the words slow down. */
 #define TALK_GAP_MAX_MS 1000
+#define TALK_BEEP_SAMPLES (SAMPLE_RATE / 2) /* half a second of three DTMF keys at once */
+#define TALK_BEEP_FADE (SAMPLE_RATE / 200) /* 5ms each end, so it doesn't click */
 #define TALK_SHOW_MS 1000 /* the time stays on the LCD this long after the beep */
 static int talk_show_ms;
 #define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
@@ -287,6 +289,9 @@ static struct {
   uint32_t gap[TALK_WORDS]; /* output samples of silence after each */
   int count, next;
   uint32_t wait;               /* output samples of silence before the next word */
+  uint32_t step;               /* Q16 source samples an output sample: TALK_STEP or slower */
+  uint32_t beep_left;          /* output samples of beep still to play */
+  uint32_t beep_phase[6], beep_step[6];
   int playing;                 /* a word is under way */
   const uint8_t *data;
   uint32_t length, pos;        /* the word's length in source samples; where we are, in Q16 */
@@ -414,9 +419,9 @@ static int length_percent(int value, int inst, int s)
 }
 
 /* A word's length in output samples: as long as talk_render takes over it. */
-static uint32_t talk_samples(int word)
+static uint32_t talk_samples(int word, uint32_t step)
 {
-  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + TALK_STEP - 1) / TALK_STEP;
+  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + step - 1) / step;
 }
 
 static int32_t talk_decode(void)
@@ -452,11 +457,25 @@ static int32_t talk_render(void)
     talk.wait--;
     return 0;
   }
-  if (!talk.playing) {
-    if (talk.next >= talk.count) {
+  if (!talk.playing && talk.next >= talk.count) {
+    if (talk.beep_left == 0) {
       talk.active = 0;
       return 0;
     }
+    uint32_t total = TALK_BEEP_SAMPLES, done = total - talk.beep_left--;
+    int32_t sum = 0, env = TALK_BEEP_FADE;
+    for (int i = 0; i < 6; i++) {
+      sum += sine_table[talk.beep_phase[i] >> 24];
+      talk.beep_phase[i] += talk.beep_step[i];
+    }
+    if (done < TALK_BEEP_FADE) {
+      env = (int32_t)done;
+    } else if (talk.beep_left < TALK_BEEP_FADE) {
+      env = (int32_t)talk.beep_left;
+    }
+    return sum / 24 * env / TALK_BEEP_FADE; /* six sines, at most a drum voice's level */
+  }
+  if (!talk.playing) {
     int word = talk.word[talk.next];
     talk.data = tv_data + tv_clip[word].offset;
     talk.length = tv_clip[word].samples;
@@ -474,7 +493,7 @@ static int32_t talk_render(void)
   }
   int32_t frac = (int32_t)((talk.pos >> 8) & 0xff);
   int32_t out = talk.before + (((talk.after - talk.before) * frac) >> 8);
-  talk.pos += TALK_STEP;
+  talk.pos += talk.step;
   if ((talk.pos >> 16) + 1 >= talk.length) {
     talk.playing = 0;
     talk.wait = talk.gap[talk.next];
@@ -1025,9 +1044,7 @@ static uint32_t talk_build(uint32_t at)
 
   talk.count = 0;
 #define SAY(w, after) (talk.word[talk.count] = (uint8_t)(w), talk.gap[talk.count++] = (after))
-  SAY(TV_AT_THE_TONE, gap);
-  SAY(TV_THE_TIME, gap);
-  SAY(TV_WILL_BE, gap);
+  SAY(TV_INTRO, gap);
   SAY(tv_neutral[hours ? hours : 12], gap);
   if (minutes == 0) {
     SAY(TV_N0, gap); /* until there's an "o'clock" */
@@ -1051,47 +1068,79 @@ static uint32_t talk_build(uint32_t at)
   }
 #undef SAY
   for (int i = 0; i < talk.count; i++) {
-    length += talk_samples(talk.word[i]) + talk.gap[i];
+    length += talk_samples(talk.word[i], TALK_STEP) + talk.gap[i];
   }
-  talk.word[talk.count] = TV_BEEP;
-  talk.gap[talk.count++] = 0;
   return length;
 }
 
 /* Announce the next ten-second mark there's time to say, starting at once: the pauses between
- * words stretch evenly, up to TALK_GAP_MAX_MS, and the one before the beep takes the rest, so the
- * beep lands on it. */
+ * words stretch evenly up to TALK_GAP_MAX_MS, and past that the words slow down, so the beep lands
+ * on it. */
 static void talk_start(void)
 {
   talk.active = 0;
   clock_update();
   uint32_t now = clock_seconds, into = now % 10 * LF_HZ + clock_ticks; /* RTC ticks into this ten */
+  uint32_t at, spare;
 
   for (uint32_t tens = 1;; tens++) {
-    uint32_t at = (now - now % 10 + 10 * tens) % 86400U;
-    uint32_t length = talk_build(at);
-    uint32_t length_ticks = (uint32_t)((uint64_t)length * LF_HZ / SAMPLE_RATE);
+    at = (now - now % 10 + 10 * tens) % 86400U;
+    uint32_t length_ticks = (uint32_t)((uint64_t)talk_build(at) * LF_HZ / SAMPLE_RATE);
     uint32_t mark = tens * 10 * LF_HZ;
     if (mark >= into + length_ticks) {
-      talk.at = at;
-      talk.next = 0;
-      talk.playing = 0;
-      uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
-      uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
-      uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
-      uint32_t share = spare / gaps, left = spare;
-      for (uint32_t i = 0; i + 1 < gaps; i++) {
-        uint32_t add = talk.gap[i] + share > cap ? (cap > talk.gap[i] ? cap - talk.gap[i] : 0) : share;
-        talk.gap[i] += add;
-        left -= add;
-      }
-      talk.gap[gaps - 1] += left; /* before the beep */
-      talk.wait = 0;
-      __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
-      talk.active = 1;
-      return;
+      spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
+      break;
     }
   }
+
+  /* Stretch the pauses, each after a word, the last before the beep. */
+  uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
+  uint32_t share = spare / (uint32_t)talk.count, left = spare;
+  for (int i = 0; i < talk.count; i++) {
+    uint32_t room = cap > talk.gap[i] ? cap - talk.gap[i] : 0;
+    uint32_t add = share < room ? share : room;
+    talk.gap[i] += add;
+    left -= add;
+  }
+  /* Then slow the words to take up what's left, and put any rounding in the last pause. */
+  talk.step = TALK_STEP;
+  if (left > 0) {
+    uint32_t words = 0, slowed = 0;
+    for (int i = 0; i < talk.count; i++) {
+      words += talk_samples(talk.word[i], TALK_STEP);
+    }
+    talk.step = (uint32_t)((uint64_t)TALK_STEP * words / (words + left));
+    for (int i = 0; i < talk.count; i++) {
+      slowed += talk_samples(talk.word[i], talk.step);
+    }
+    int32_t rest = (int32_t)(words + left) - (int32_t)slowed;
+    uint32_t *last = &talk.gap[talk.count - 1];
+    *last = rest < 0 && (uint32_t)-rest > *last ? 0 : *last + rest;
+  }
+
+  /* The beep: three different DTMF keys at once. */
+  static uint32_t seed;
+  uint16_t chosen = 0;
+  for (int k = 0; k < 3;) {
+    seed = seed * 1664525U + 1013904223U + RTC->CNT;
+    int key = (int)(seed >> 16) % SOUNDS;
+    if (chosen & (1U << key)) {
+      continue;
+    }
+    chosen |= (uint16_t)(1U << key);
+    talk.beep_step[2 * k] = low_steps[key];
+    talk.beep_step[2 * k + 1] = high_steps[key];
+    talk.beep_phase[2 * k] = talk.beep_phase[2 * k + 1] = 0;
+    k++;
+  }
+  talk.beep_left = TALK_BEEP_SAMPLES;
+
+  talk.at = at;
+  talk.next = 0;
+  talk.playing = 0;
+  talk.wait = 0;
+  __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
+  talk.active = 1;
 }
 
 static int message_sync = -1; /* showing SY<n> instead of a number */

@@ -32,6 +32,7 @@ FADE = 0.004  # seconds of fade at each trimmed end, so cuts don't click
 TARGET_RMS = 0.16  # of full scale, over the sounding part
 PEAK_MAX = 0.97
 GAP = 0.04  # seconds of silence between words: futel's TV_GAP_SAMPLES
+BEEP = 0.5  # seconds, for the preview: futel's TALK_BEEP_SAMPLES
 
 STEP_TABLE = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -139,10 +140,11 @@ def adpcm_decode(data, n):
 
 def sequence(names, neutral, falling, hours, minutes, seconds):
     """The words for a time, as (clip, seconds of silence after), at the shortest: futel's
-    talk_build. futel then stretches the gaps to land the beep on its ten-second mark."""
+    talk_build. futel then stretches the gaps, and past a point slows the words, to land the beep
+    on its ten-second mark. The beep is three DTMF keys at once, which futel makes itself."""
     n = lambda v: names[neutral[v]]
     f = lambda v: names[falling[v]]
-    words = ["AT_THE_TONE", "THE_TIME", "WILL_BE", n(hours % 12 or 12)]
+    words = ["INTRO", n(hours % 12 or 12)]
     if minutes == 0:
         words += ["N0", "F0"]  # until there's an "o'clock"
     elif minutes < 10:
@@ -153,9 +155,9 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
         words += [n(minutes - minutes % 10), f(minutes % 10)]
     out = [(w, GAP) for w in words]
     if seconds == 0:
-        out += [("N0", GAP), ("F0", GAP), ("BEEP", 0)]  # until there's an "exactly"
+        out += [("N0", GAP), ("F0", GAP)]  # until there's an "exactly"
     else:
-        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", GAP), ("BEEP", 0)]
+        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", GAP)]
     return out
 
 
@@ -166,12 +168,9 @@ def main():
         clips.append((name, normalize(x)))
         return len(clips) - 1
 
-    add("AT_THE_TONE", trim(decode(find("at the tone.wav"))))
-    add("THE_TIME", trim(decode(find("the time.wav"))))
-    add("WILL_BE", trim(decode(find("will be.wav"))))
+    add("INTRO", trim(decode(find("atthetonethetimewillbe.wav"))))
     add("AND", trim(decode(find("and.wav"))))
     add("SECONDS", trim(decode(find("seconds.wav"))))
-    add("BEEP", trim(decode(find("BEEP.wav"))))
 
     neutral, falling = {}, {}
     for d in range(10):
@@ -197,6 +196,13 @@ def main():
             i = names.index(word)
             o, count = offsets[i]
             pcm += adpcm_decode(data[o:], count) + [0] * int(gap * RATE)
+        import random
+        low, high = (697, 770, 852, 941), (1209, 1336, 1477, 1633)
+        keys = [random.randrange(16) for _ in range(3)]
+        for i in range(int(BEEP * RATE)):
+            t = i / RATE
+            v = sum(math.sin(2 * math.pi * low[k // 4] * t) + math.sin(2 * math.pi * high[k % 4] * t) for k in keys)
+            pcm.append(int(v * 32767 / 6))
         with wave.open(sys.argv[2], "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
