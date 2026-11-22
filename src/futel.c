@@ -230,15 +230,27 @@ volatile struct {
 } sync_stats;
 
 /* Playing an ADPCM clip from time_voice.h at any speed: decoding runs forward as the position
- * passes samples, keeping the two either side of it to blend between. Backwards, it decodes a
- * block at a time into block, from the clip's restart points, and reads that from the end. */
+ * passes samples, keeping the two either side of it to blend between.
+ *
+ * Backwards, the clip is read in segments of SEGMENT samples (plus the next one, to blend with),
+ * from the end. While one segment plays from its buffer, the one before it is decoded into the
+ * other a few samples a call, from the restart point before it: all at once would take long
+ * enough to make audio_render late. A clip starts warming up: silent, holding its place, until
+ * its first two segments are decoded, which is a couple of milliseconds. */
+#define SEGMENT (TV_MARK_EVERY / 2)
+#define SEGMENT_DECODES 2 /* a call: enough for playing up to about 5x speed without waiting */
+typedef int16_t adpcm_segment_t[2][SEGMENT + 1];
 typedef struct {
   const uint8_t *data;
   uint32_t length, decoded; /* in source samples */
   int32_t predictor, index, before, after;
-  int16_t *block;       /* backwards only: TV_MARK_EVERY + 1 samples from block_at */
-  uint32_t block_at;    /* the first sample in block, or length when none */
-  uint16_t marks;       /* the clip's first restart point */
+  /* Backwards only: */
+  int16_t (*segment)[SEGMENT + 1];
+  int playing;             /* which buffer has segment number shown */
+  int warming;             /* still decoding the first two segments: play silence, don't move */
+  int shown, filling;      /* segment numbers, filling -1 when there's none to decode */
+  uint32_t filled;         /* samples of filling decoded so far */
+  uint16_t marks;          /* the clip's first restart point */
 } adpcm_t;
 
 static int32_t adpcm_decode(adpcm_t *a)
@@ -270,36 +282,66 @@ static void adpcm_start(adpcm_t *a, int clip)
   a->length = tv_clip[clip].samples;
   a->decoded = 0;
   a->predictor = a->index = 0;
-  a->block = 0;
+  a->segment = 0;
+  a->warming = 0;
   a->before = adpcm_decode(a);
   a->after = adpcm_decode(a);
 }
 
-/* Play a clip with restart points backwards, decoding into block. */
-static void adpcm_start_backwards(adpcm_t *a, int clip, int16_t *block)
+/* Start decoding segment n into the buffer not playing. */
+static void adpcm_fill_start(adpcm_t *a, int n)
+{
+  int mark = n * SEGMENT / TV_MARK_EVERY;
+  a->filling = n;
+  a->filled = 0;
+  a->decoded = (uint32_t)mark * TV_MARK_EVERY;
+  a->predictor = tv_mark_predictor[a->marks + mark];
+  a->index = tv_mark_index[a->marks + mark];
+}
+
+/* Decode up to count more samples of the filling segment. Returns 1 when it's done. */
+static int adpcm_fill(adpcm_t *a, int count)
+{
+  uint32_t from = (uint32_t)a->filling * SEGMENT;
+  while (a->filled < SEGMENT + 1 && a->decoded < a->length) {
+    if (count-- <= 0) {
+      return 0;
+    }
+    uint32_t i = a->decoded;
+    int32_t v = adpcm_decode(a);
+    if (i >= from) { /* the samples before it only bring the decoder up to it */
+      a->segment[!a->playing][a->filled++] = (int16_t)v;
+    }
+  }
+  return 1;
+}
+
+/* Make segment n the one playing, and start on the one before it. */
+static void adpcm_show(adpcm_t *a, int n)
+{
+  if (a->filling != n) {
+    adpcm_fill_start(a, n);
+  }
+  adpcm_fill(a, 2 * SEGMENT + 1); /* normally done already */
+  a->playing = !a->playing;
+  a->shown = n;
+  if (n > 0) {
+    adpcm_fill_start(a, n - 1);
+  } else {
+    a->filling = -1;
+  }
+}
+
+/* Play a clip with restart points backwards, from segment buffers. */
+static void adpcm_start_backwards(adpcm_t *a, int clip, adpcm_segment_t segment)
 {
   a->data = tv_data + tv_clip[clip].offset;
   a->length = tv_clip[clip].samples;
   a->marks = tv_clip[clip].marks;
-  a->block = block;
-  a->block_at = a->length;
-}
-
-/* Source sample i of a clip played backwards. */
-static int32_t adpcm_backwards_sample(adpcm_t *a, uint32_t i)
-{
-  if (i < a->block_at || i > a->block_at + TV_MARK_EVERY) {
-    /* i - 1 is wanted next, so start the block a sample early when i begins one */
-    uint32_t mark = (i ? i - 1 : 0) / TV_MARK_EVERY;
-    a->block_at = mark * TV_MARK_EVERY;
-    a->decoded = a->block_at;
-    a->predictor = tv_mark_predictor[a->marks + mark];
-    a->index = tv_mark_index[a->marks + mark];
-    for (int k = 0; k <= TV_MARK_EVERY && a->decoded < a->length; k++) {
-      a->block[k] = (int16_t)adpcm_decode(a);
-    }
-  }
-  return a->block[i - a->block_at];
+  a->segment = segment;
+  a->shown = -1;
+  a->warming = 1;
+  adpcm_fill_start(a, (int)(a->length - 2) / SEGMENT); /* the segment with the last sample's blend */
 }
 
 /* The sample at pos, Q16 source samples from the start, which only moves forward; backwards,
@@ -307,9 +349,35 @@ static int32_t adpcm_backwards_sample(adpcm_t *a, uint32_t i)
 static int32_t adpcm_at(adpcm_t *a, uint32_t pos)
 {
   uint32_t at = pos >> 16;
-  if (a->block) {
+  if (a->segment) {
+    /* source sample i blends toward i - 1; segment n holds n * SEGMENT up to a sample past it */
+    if (a->warming) {
+      if (adpcm_fill(a, SEGMENT_DECODES)) {
+        if (a->shown < 0) { /* the first is done: show it and start on the one before */
+          int n = a->filling;
+          a->playing = !a->playing;
+          a->shown = n;
+          a->filling = -1;
+          if (n > 0) {
+            adpcm_fill_start(a, n - 1);
+          }
+          a->warming = n > 0;
+        } else {
+          a->warming = 0; /* the one before is done too */
+        }
+      }
+      return 0;
+    }
     uint32_t i = at < a->length ? a->length - 1 - at : 0;
-    int32_t here = adpcm_backwards_sample(a, i), next = i ? adpcm_backwards_sample(a, i - 1) : here;
+    int n = i ? (int)((i - 1) / SEGMENT) : 0;
+    if (n != a->shown) {
+      adpcm_show(a, n);
+    } else if (a->filling >= 0) {
+      adpcm_fill(a, SEGMENT_DECODES);
+    }
+    const int16_t *seg = a->segment[a->playing];
+    uint32_t k = i - (uint32_t)n * SEGMENT;
+    int32_t here = seg[k], next = k ? seg[k - 1] : here;
     return here + (((next - here) * (int32_t)((pos >> 8) & 0xff)) >> 8);
   }
   while (a->decoded < at + 2 && a->decoded < a->length) {
@@ -334,7 +402,7 @@ typedef struct {
   uint32_t sample_pos, sample_end, sample_step;
   int spoken;      /* B, playing a number from time_voice.h instead of its drum */
   adpcm_t speech;
-  int16_t backwards[TV_MARK_EVERY + 1]; /* speech's block, when it plays backwards */
+  adpcm_segment_t backwards; /* speech's segments, when it plays backwards */
   int filter_mode;
   int32_t filter_coef, filter_low, filter_band;
 } voice_t;
@@ -656,7 +724,9 @@ int16_t audio_render(void)
         blend = (v->filter_mode == FILTER_LOW ? v->filter_low : high) * 2;
       }
       part[INSTRUMENT_DRUMS] += (blend * v->amp) >> 15;
-      v->sample_pos += v->sample_step;
+      if (!(v->spoken && v->speech.warming)) {
+        v->sample_pos += v->sample_step;
+      }
       continue;
     }
     int32_t tone = (sine_table[v->low_phase >> 24] + sine_table[v->high_phase >> 24]) / 2;
