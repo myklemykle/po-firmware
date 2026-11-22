@@ -55,9 +55,13 @@ def decode(path):
     return [v / 32768 for v in a]
 
 
+USED = set()
+
+
 def find(pattern):
     hits = sorted(glob.glob(os.path.join(SRC, pattern)))
     assert len(hits) == 1, f"{pattern}: {len(hits)} matches in {SRC}"
+    USED.add(os.path.basename(hits[0]))
     return hits[0]
 
 
@@ -177,7 +181,8 @@ def main():
     neutral, falling = {}, {}
     for d in range(10):
         neutral[d] = add(f"N{d}", trim(decode(find(f"{d} Neutral Inflection*"))))
-        falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
+        if d:  # no number ends in a falling "oh"
+            falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
     for n in (10, 11, 12, 20, 30, 40, 50):
         neutral[n] = add(f"N{n}", trim(decode(find(f"{n}_.mp3"))))
     for n in list(range(10, 20)) + [20, 30, 40, 50]:
@@ -249,6 +254,9 @@ def main():
     open(OUT, "w").write("\n".join(lines))
     total = sum(n for _, n in offsets)
     print(f"{len(clips)} clips, {total / RATE:.2f}s, {len(data)} bytes")
+    unused = sorted(f for f in os.listdir(SRC) if f not in USED and not f.startswith("."))
+    if unused:
+        print("unused: " + "\n        ".join(unused))
 
 
 if __name__ == "__main__":
