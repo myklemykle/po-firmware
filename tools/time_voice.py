@@ -157,7 +157,7 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
     if seconds == 0:
         out += [("N0", GAP), ("F0", GAP)]  # until there's an "exactly"
     else:
-        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", GAP)]
+        out += [("AND", 0), (n(seconds), GAP), ("SECONDS", GAP)]
     return out
 
 

@@ -21,7 +21,7 @@
  *   sound + number       select a sound
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
- *                        on the ten-second mark announced, up to a second each, then the
+ *                        on the ten-second mark announced, up to 0.8s each, then the
  *                        words slowed to fill the rest. The beep is three DTMF keys at once.
  *                        Shows the time until a second after the beep.
  *                        Pressed again, it stops
@@ -276,7 +276,7 @@ static volatile int supply_mv;
  * clears active when the beep is done. */
 #define TALK_WORDS 12
 /* The longest a pause between words stretches to; past that, the words slow down. */
-#define TALK_GAP_MAX_MS 1000
+#define TALK_GAP_MAX_MS 800
 #define TALK_BEEP_SAMPLES (SAMPLE_RATE / 2) /* half a second of three DTMF keys at once */
 #define TALK_BEEP_FADE (SAMPLE_RATE / 200) /* 5ms each end, so it doesn't click */
 #define TALK_SHOW_MS 1000 /* the time stays on the LCD this long after the beep */
@@ -1062,7 +1062,7 @@ static uint32_t talk_build(uint32_t at)
     SAY(TV_N0, gap); /* until there's an "exactly" */
     SAY(TV_F0, gap);
   } else {
-    SAY(TV_AND, gap);
+    SAY(TV_AND, 0); /* run straight on into the seconds */
     SAY(tv_neutral[seconds], gap);
     SAY(TV_SECONDS, gap);
   }
@@ -1093,11 +1093,15 @@ static void talk_start(void)
     }
   }
 
-  /* Stretch the pauses, each after a word, the last before the beep. */
-  uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
-  uint32_t share = spare / (uint32_t)talk.count, left = spare;
+  /* Stretch the pauses, each after a word, the last before the beep. Words run straight on
+   * from one with no pause after it. */
+  uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000), pauses = 0;
   for (int i = 0; i < talk.count; i++) {
-    uint32_t room = cap > talk.gap[i] ? cap - talk.gap[i] : 0;
+    pauses += talk.gap[i] > 0;
+  }
+  uint32_t share = spare / pauses, left = spare;
+  for (int i = 0; i < talk.count; i++) {
+    uint32_t room = talk.gap[i] == 0 ? 0 : cap > talk.gap[i] ? cap - talk.gap[i] : 0;
     uint32_t add = share < room ? share : room;
     talk.gap[i] += add;
     left -= add;
