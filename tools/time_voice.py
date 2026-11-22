@@ -24,6 +24,7 @@ import sys
 RATE = 8000
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "samples", "time pieces")
+SAMPLES = os.path.join(HERE, "..", "samples")
 OUT = os.path.join(HERE, "..", "src", "time_voice.h")
 
 SILENCE = 0.02  # of full scale: below this counts as silence when trimming
@@ -32,6 +33,8 @@ FADE = 0.004  # seconds of fade at each trimmed end, so cuts don't click
 TARGET_RMS = 0.16  # of full scale, over the sounding part
 PEAK_MAX = 0.97
 GAP = 0.04  # seconds of silence between words: futel's TV_GAP_SAMPLES
+BEEP = 0.5  # seconds, for the preview: futel's TALK_BEEP_SAMPLES
+MARK_EVERY = 128  # samples between restart points, for the clips futel plays backwards
 
 STEP_TABLE = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -54,10 +57,21 @@ def decode(path):
     return [v / 32768 for v in a]
 
 
+USED = set()
+
+
 def find(pattern):
     hits = sorted(glob.glob(os.path.join(SRC, pattern)))
     assert len(hits) == 1, f"{pattern}: {len(hits)} matches in {SRC}"
+    USED.add(os.path.basename(hits[0]))
     return hits[0]
+
+
+def excerpt(name, start, end):
+    """Part of a longer recording in samples/, from start to end seconds."""
+    USED.add(name)
+    x = decode(os.path.join(SAMPLES, name))
+    return x[int(start * RATE):int(end * RATE)]
 
 
 def trim(x, keep_end=False):
@@ -82,10 +96,13 @@ def normalize(x):
     return [v * gain for v in x]
 
 
-def adpcm(x):
-    """IMA ADPCM, two samples a byte, low nibble first. Starts from 0 at index 0."""
+def adpcm(x, marks=None):
+    """IMA ADPCM, two samples a byte, low nibble first. Starts from 0 at index 0. Appends the
+    decoder's state before every MARK_EVERY'th sample to marks, if given."""
     pred, index, out, nib = 0, 0, bytearray(), []
-    for v in x:
+    for i, v in enumerate(x):
+        if marks is not None and i % MARK_EVERY == 0:
+            marks.append((pred, index))
         s = max(-32768, min(32767, int(round(v * 32767))))
         step = STEP_TABLE[index]
         diff = s - pred
@@ -139,12 +156,13 @@ def adpcm_decode(data, n):
 
 def sequence(names, neutral, falling, hours, minutes, seconds):
     """The words for a time, as (clip, seconds of silence after), at the shortest: futel's
-    talk_build. futel then stretches the gaps to land the beep on its ten-second mark."""
+    talk_build. futel then stretches the gaps, and past a point slows the words, to land the beep
+    on its ten-second mark. The beep is three DTMF keys at once, which futel makes itself."""
     n = lambda v: names[neutral[v]]
     f = lambda v: names[falling[v]]
-    words = ["AT_THE_TONE", "THE_TIME", "WILL_BE", n(hours % 12 or 12)]
+    words = ["INTRO", n(hours % 12 or 12)]
     if minutes == 0:
-        words += ["N0", "F0"]  # until there's an "o'clock"
+        words += ["OCLOCK"]
     elif minutes < 10:
         words += ["N0", f(minutes)]  # "oh"
     elif minutes < 20 or minutes % 10 == 0:
@@ -153,9 +171,9 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
         words += [n(minutes - minutes % 10), f(minutes % 10)]
     out = [(w, GAP) for w in words]
     if seconds == 0:
-        out += [("N0", GAP), ("F0", GAP), ("BEEP", 0)]  # until there's an "exactly"
+        out += [("EXACTLY", GAP)]
     else:
-        out += [("AND", GAP), (n(seconds), GAP), ("SECONDS", GAP), ("BEEP", 0)]
+        out += [("AND", "half"), (n(seconds), GAP), ("SECONDS", GAP)]
     return out
 
 
@@ -166,27 +184,45 @@ def main():
         clips.append((name, normalize(x)))
         return len(clips) - 1
 
-    add("AT_THE_TONE", trim(decode(find("at the tone.wav"))))
-    add("THE_TIME", trim(decode(find("the time.wav"))))
-    add("WILL_BE", trim(decode(find("will be.wav"))))
+    add("INTRO", trim(decode(find("atthetonethetimewillbe.wav"))))
     add("AND", trim(decode(find("and.wav"))))
     add("SECONDS", trim(decode(find("seconds.wav"))))
-    add("BEEP", trim(decode(find("BEEP.wav"))))
+    add("OCLOCK", trim(decode(find("o'clock.wav"))))
+    exactly = add("EXACTLY", trim(decode(find("exactly.wav"))))
 
     neutral, falling = {}, {}
     for d in range(10):
         neutral[d] = add(f"N{d}", trim(decode(find(f"{d} Neutral Inflection*"))))
-        falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
+        if d:  # no number ends in a falling "oh"
+            falling[d] = add(f"F{d}", trim(decode(find(f"{d} Falling Inflection*"))))
     for n in (10, 11, 12, 20, 30, 40, 50):
         neutral[n] = add(f"N{n}", trim(decode(find(f"{n}_.mp3"))))
     for n in list(range(10, 20)) + [20, 30, 40, 50]:
         falling[n] = add(f"F{n}", trim(decode(find(f"{n}.mp3"))))
 
+    # futel's effects 1 and 2 on B: the clip each key says instead of its sample. 1: the key's
+    # number, odd ones rising where there's a rising recording.
+    phrases = [
+        add("DIAL1", trim(decode(find("dial 1.wav")))),
+        add("HANGUP", trim(excerpt("please hang up and try again.wav", 0.27, 0.62))),
+        add("TRYAGAIN", trim(excerpt("please hang up and try again.wav", 0.78, 1.60))),
+        add("PARTY", trim(decode(find("partytime.wav")))),
+    ]
+    fx = [[neutral.get(n) if n % 2 and n in neutral else falling[n] for n in range(1, 17)],
+          [falling[n] for n in (17, 18, 19, 20, 30, 40, 50)] + [exactly]
+          + phrases]
+    fx[1] += [None] * (16 - len(fx[1]))
+
     data, lines = bytearray(), []
-    offsets = []
-    for name, x in clips:
+    offsets, marks, first_mark = [], [], []
+    backwards = {c for row in fx for c in row if c is not None}  # futel's effects 3 and 4
+    for i, (name, x) in enumerate(clips):
         offsets.append((len(data), len(x)))
-        data += adpcm(x)
+        first_mark.append(len(marks) if i in backwards else None)
+        data += adpcm(x, marks if i in backwards else None)
+    check = adpcm_decode(data[offsets[-1][0]:], offsets[-1][1]) if first_mark[-1] is not None else []
+    for k in range(1, len(check) // MARK_EVERY):  # each mark restarts decoding where it says
+        assert marks[first_mark[-1] + k][0] == check[k * MARK_EVERY - 1]
 
     if len(sys.argv) == 3 and sys.argv[1].count(":") == 2:  # preview: HH:MM:SS out.wav
         import wave
@@ -196,7 +232,16 @@ def main():
         for word, gap in sequence(names, neutral, falling, h, m, sec):
             i = names.index(word)
             o, count = offsets[i]
+            if gap == "half":  # half the word's own length, as before the seconds
+                gap = count / 2 / RATE
             pcm += adpcm_decode(data[o:], count) + [0] * int(gap * RATE)
+        import random
+        low, high = (697, 770, 852, 941), (1209, 1336, 1477, 1633)
+        keys = [random.randrange(16) for _ in range(3)]
+        for i in range(int(BEEP * RATE)):
+            t = i / RATE
+            v = sum(math.sin(2 * math.pi * low[k // 4] * t) + math.sin(2 * math.pi * high[k % 4] * t) for k in keys)
+            pcm.append(int(v * 32767 / 6))
         with wave.open(sys.argv[2], "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
@@ -215,12 +260,23 @@ def main():
         "#define TV_NONE 0xFF",
         f"#define TV_GAP_SAMPLES {int(GAP * RATE)} /* between words */",
         f"#define TV_CLIPS {len(clips)}",
+        f"#define TV_MARK_EVERY {MARK_EVERY} /* samples between restart points */",
+        "#define TV_NO_MARKS 0xFFFF",
         "enum {",
     ]
     lines += [f"\tTV_{name} = {i}," for i, (name, _) in enumerate(clips)]
-    lines += ["};", "", "/* Each clip's offset in tv_data, in bytes, and length, in samples. */",
-              "static const struct { uint32_t offset; uint16_t samples; } tv_clip[TV_CLIPS] = {"]
-    lines += [f"\t{{ {o}, {n} }}, /* {name}: {n / RATE:.3f}s */" for (o, n), (name, _) in zip(offsets, clips)]
+    lines += ["};", "", "/* Each clip's offset in tv_data, in bytes, its length, in samples, and its first restart",
+              " * point in tv_mark_*, or TV_NO_MARKS. Restart point k is the decoder's predictor and index",
+              " * before sample k * TV_MARK_EVERY. */",
+              "static const struct { uint32_t offset; uint16_t samples, marks; } tv_clip[TV_CLIPS] = {"]
+    lines += [f"\t{{ {o}, {n}, {'TV_NO_MARKS' if m is None else m} }}, /* {name}: {n / RATE:.3f}s */"
+              for (o, n), (name, _), m in zip(offsets, clips, first_mark)]
+    lines += ["};", "", f"static const int16_t tv_mark_predictor[{len(marks)}] = {{"]
+    for i in range(0, len(marks), 12):
+        lines.append("\t" + " ".join(f"{p}," for p, _ in marks[i:i + 12]))
+    lines += ["};", f"static const uint8_t tv_mark_index[{len(marks)}] = {{"]
+    for i in range(0, len(marks), 24):
+        lines.append("\t" + " ".join(f"{x}," for _, x in marks[i:i + 24]))
     lines += ["};", ""]
     for label, table in (("neutral", neutral), ("falling", falling)):
         row = [str(table.get(n, "TV_NONE")) for n in range(51)]
@@ -228,6 +284,11 @@ def main():
         for i in range(0, 51, 10):
             lines.append("\t" + " ".join(f"{v}," for v in row[i:i + 10]))
         lines += ["};", ""]
+    lines.append("/* What each key says under futel's effects 1 and 2, or TV_NONE. */")
+    lines.append("static const uint8_t tv_fx[2][16] = {")
+    for row in fx:
+        lines.append("\t{ " + " ".join(f"{'TV_NONE' if v is None else v}," for v in row) + " },")
+    lines += ["};", ""]
     lines.append("static const int16_t tv_step[89] = {")
     for i in range(0, 89, 12):
         lines.append("\t" + " ".join(f"{v}," for v in STEP_TABLE[i:i + 12]))
@@ -238,7 +299,10 @@ def main():
     lines += ["};", ""]
     open(OUT, "w").write("\n".join(lines))
     total = sum(n for _, n in offsets)
-    print(f"{len(clips)} clips, {total / RATE:.2f}s, {len(data)} bytes")
+    print(f"{len(clips)} clips, {total / RATE:.2f}s, {len(data)} bytes, {len(marks)} restart points")
+    unused = sorted(f for f in os.listdir(SRC) if f not in USED and not f.startswith("."))
+    if unused:
+        print("unused: " + "\n        ".join(unused))
 
 
 if __name__ == "__main__":

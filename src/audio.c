@@ -348,7 +348,7 @@ uint32_t audio_phase_step(uint32_t hz)
  * through one half, the other is rendered (out) or read (in), so the CPU hears from audio once
  * per BLOCK frames rather than per sample. Underruns glitch the I2S clocks, which seems to silence
  * the codec; the DMA never stops for long enough. */
-#define BLOCK 64 /* frames: 1.4ms */
+#define BLOCK AUDIO_BLOCK /* frames */
 #define DMA_OUT 0
 #define DMA_IN 1
 
@@ -430,6 +430,14 @@ static void line_in(const int16_t *frames)
   }
 }
 
+/* For a debugger: CPU cycles (48MHz) from a half being ready to render to its rendering
+ * starting, and rendering it; the most of each since boot. A half lasts 65536. */
+volatile struct {
+  uint32_t wait_max, render_max, total_max, over_half;
+  uint32_t render_cycles; /* the total, since reset */
+} audio_timing;
+static uint32_t render_wanted_at;
+
 /* A half finished: re-arm it (the DMA has moved on to the other), then fill or read it. */
 void DMA_IRQHandler(void)
 {
@@ -443,6 +451,7 @@ void DMA_IRQHandler(void)
       audio_in_stats.late_renders++;
     }
     render_into = out_buffer[alt];
+    render_wanted_at = DWT->CYCCNT;
     SCB->ICSR = SCB_ICSR_PENDSVSET_Msk;
   }
   if (done & (1U << DMA_IN)) {
@@ -452,17 +461,35 @@ void DMA_IRQHandler(void)
   }
 }
 
+/* Per sample, for programs that render that way. */
+__attribute__((weak)) void audio_render_block(int16_t *out, int n)
+{
+  for (int i = 0; i < n; i++) {
+    out[i] = audio_render();
+  }
+}
+
 void PendSV_Handler(void)
 {
   volatile int16_t *into = render_into;
 
   if (into) {
-    for (int i = 0; i < BLOCK; i++) {
-      int16_t s = audio_render(); /* the same sample goes to both channels */
-      into[2 * i] = s;
-      into[2 * i + 1] = s;
+    uint32_t start = DWT->CYCCNT, wait = start - render_wanted_at;
+    int16_t mono[BLOCK];
+    audio_render_block(mono, BLOCK);
+    for (int i = 0; i < BLOCK; i++) { /* the same sample goes to both channels */
+      into[2 * i] = mono[i];
+      into[2 * i + 1] = mono[i];
     }
     render_into = 0;
+    uint32_t took = DWT->CYCCNT - start;
+    audio_timing.render_cycles += took;
+    audio_timing.wait_max = wait > audio_timing.wait_max ? wait : audio_timing.wait_max;
+    audio_timing.render_max = took > audio_timing.render_max ? took : audio_timing.render_max;
+    if (wait + took > audio_timing.total_max) {
+      audio_timing.total_max = wait + took;
+    }
+    audio_timing.over_half += took > BLOCK * (HFXO_HZ / SAMPLE_RATE) / 2;
   }
 }
 
@@ -555,6 +582,9 @@ void audio_init(void)
   mclk_init();
   i2s_init();
   NVIC_SetPriority(PendSV_IRQn, AUDIO_RENDER_PRIORITY);
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; /* for audio_timing */
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   dma_start();
   i2c_init();
   codec_init();

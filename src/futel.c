@@ -19,10 +19,19 @@
  *   pattern + write + number
  *                        copy the current pattern there, on the current instrument
  *   sound + number       select a sound
+ *   fx + number          play that effect on the current side while held, over its effects
+ *                        track; fx + 16 plays none. In write mode or holding write, while
+ *                        playing, it records onto each step it's held over, 16 clearing them.
+ *                        Effects on B: 1 has each key say its number instead of its sample,
+ *                        2 a phrase (17, 18, 19, 20, 30, 40, 50, "exactly", "dial 1",
+ *                        "hang up", "try again", "party time"; keys 13-16 play as usual),
+ *                        3 and 4 the same played backwards.
+ *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
- *                        on the ten-second mark announced: each up to a cap, the rest before
- *                        the beep. Shows the time until a second after the beep.
+ *                        on the ten-second mark announced, up to 0.8s each, then the
+ *                        words slowed to fill the rest. The beep is three DTMF keys at once.
+ *                        Shows the time until a second after the beep.
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
@@ -120,7 +129,6 @@
 #define SWING_MAX 95 /* percent of a step that even-numbered steps get delayed */
 #define MIN_STEP_TICKS 8 /* COMP0 takes a few ticks to sync, so never schedule closer than this */
 
-#define CONTROL_SAMPLES 64 /* recompute animated pitches about every 1.4ms */
 #define SMOOTHING_SHIFT 3 /* each update moves 1/8 of the way, smoothing over about 11ms */
 #define KNOB_CENTER 2048
 #define KNOB_DEADZONE 60 /* so a roughly centered knob is exactly the default */
@@ -220,6 +228,168 @@ volatile struct {
   uint32_t starts, pulse_steps, timer_steps, early_pulses, short_pulses;
 } sync_stats;
 
+/* Playing an ADPCM clip from time_voice.h at any speed: decoding runs forward as the position
+ * passes samples, keeping the two either side of it to blend between.
+ *
+ * Backwards, the clip is read in segments of SEGMENT samples (plus the next one, to blend with),
+ * from the end. While one segment plays from its buffer, the one before it is decoded into the
+ * other from the restart point before it, keeping pace so as to be done halfway through: all at
+ * once would take long enough to make audio_render late. A clip starts warming up: silent,
+ * holding its place, until its first two segments are decoded, a sample a call (up to 5ms). */
+#define SEGMENT (TV_MARK_EVERY / 2)
+#define FILL_WORK (2 * SEGMENT + 1) /* the most decoding a segment takes, from its restart point */
+typedef int16_t adpcm_segment_t[2][SEGMENT + 1];
+typedef struct {
+  const uint8_t *data;
+  uint32_t length, decoded; /* in source samples */
+  int32_t predictor, index, before, after;
+  /* Backwards only: */
+  int16_t (*segment)[SEGMENT + 1];
+  int playing;             /* which buffer has segment number shown */
+  int warming;             /* still decoding the first two segments: play silence, don't move */
+  int shown, filling;      /* segment numbers, filling -1 when there's none to decode */
+  uint32_t filled;         /* samples of filling decoded so far */
+  uint32_t fill_from;      /* where decoding filling started */
+  uint16_t marks;          /* the clip's first restart point */
+} adpcm_t;
+
+static int32_t adpcm_decode(adpcm_t *a)
+{
+  uint8_t byte = a->data[a->decoded >> 1];
+  int code = a->decoded & 1 ? byte >> 4 : byte & 15;
+  int32_t step = tv_step[a->index], delta = step >> 3;
+
+  a->decoded++;
+  if (code & 4) {
+    delta += step;
+  }
+  if (code & 2) {
+    delta += step >> 1;
+  }
+  if (code & 1) {
+    delta += step >> 2;
+  }
+  a->predictor += code & 8 ? -delta : delta;
+  a->predictor = a->predictor > 32767 ? 32767 : (a->predictor < -32768 ? -32768 : a->predictor);
+  a->index += tv_index[code & 7];
+  a->index = a->index > 88 ? 88 : (a->index < 0 ? 0 : a->index);
+  return a->predictor;
+}
+
+static void adpcm_start(adpcm_t *a, int clip)
+{
+  a->data = tv_data + tv_clip[clip].offset;
+  a->length = tv_clip[clip].samples;
+  a->decoded = 0;
+  a->predictor = a->index = 0;
+  a->segment = 0;
+  a->warming = 0;
+  a->before = adpcm_decode(a);
+  a->after = adpcm_decode(a);
+}
+
+/* Start decoding segment n into the buffer not playing. */
+static void adpcm_fill_start(adpcm_t *a, int n)
+{
+  int mark = n * SEGMENT / TV_MARK_EVERY;
+  a->filling = n;
+  a->filled = 0;
+  a->decoded = a->fill_from = (uint32_t)mark * TV_MARK_EVERY;
+  a->predictor = tv_mark_predictor[a->marks + mark];
+  a->index = tv_mark_index[a->marks + mark];
+}
+
+/* Decode up to count more samples of the filling segment. Returns 1 when it's done. */
+static int adpcm_fill(adpcm_t *a, int count)
+{
+  uint32_t from = (uint32_t)a->filling * SEGMENT;
+  while (a->filled < SEGMENT + 1 && a->decoded < a->length) {
+    if (count-- <= 0) {
+      return 0;
+    }
+    uint32_t i = a->decoded;
+    int32_t v = adpcm_decode(a);
+    if (i >= from) { /* the samples before it only bring the decoder up to it */
+      a->segment[!a->playing][a->filled++] = (int16_t)v;
+    }
+  }
+  return 1;
+}
+
+/* Make segment n the one playing, and start on the one before it. */
+static void adpcm_show(adpcm_t *a, int n)
+{
+  if (a->filling != n) {
+    adpcm_fill_start(a, n);
+  }
+  adpcm_fill(a, FILL_WORK); /* normally done already */
+  a->playing = !a->playing;
+  a->shown = n;
+  if (n > 0) {
+    adpcm_fill_start(a, n - 1);
+  } else {
+    a->filling = -1;
+  }
+}
+
+/* Play a clip with restart points backwards, from segment buffers. */
+static void adpcm_start_backwards(adpcm_t *a, int clip, adpcm_segment_t segment)
+{
+  a->data = tv_data + tv_clip[clip].offset;
+  a->length = tv_clip[clip].samples;
+  a->marks = tv_clip[clip].marks;
+  a->segment = segment;
+  a->shown = -1;
+  a->warming = 1;
+  adpcm_fill_start(a, (int)(a->length - 2) / SEGMENT); /* the segment with the last sample's blend */
+}
+
+/* The sample at pos, Q16 source samples from the start, which only moves forward; backwards,
+ * from the end. */
+static int32_t adpcm_at(adpcm_t *a, uint32_t pos)
+{
+  uint32_t at = pos >> 16;
+  if (a->segment) {
+    /* source sample i blends toward i - 1; segment n holds n * SEGMENT up to a sample past it */
+    if (a->warming) {
+      if (adpcm_fill(a, 1)) {
+        if (a->shown < 0) { /* the first is done: show it and start on the one before */
+          int n = a->filling;
+          a->playing = !a->playing;
+          a->shown = n;
+          a->filling = -1;
+          if (n > 0) {
+            adpcm_fill_start(a, n - 1);
+          }
+          a->warming = n > 0;
+        } else {
+          a->warming = 0; /* the one before is done too */
+        }
+      }
+      return 0;
+    }
+    uint32_t i = at < a->length ? a->length - 1 - at : 0;
+    int n = i ? (int)((i - 1) / SEGMENT) : 0;
+    if (n != a->shown) {
+      adpcm_show(a, n);
+    } else if (a->filling >= 0) {
+      /* the part of this segment played so far, twice over, of the work, and a little ahead */
+      uint32_t played = (uint32_t)(n + 1) * SEGMENT - i;
+      int target = (int)(FILL_WORK * 2 * played / SEGMENT) + 2;
+      adpcm_fill(a, target - (int)(a->decoded - a->fill_from));
+    }
+    const int16_t *seg = a->segment[a->playing];
+    uint32_t k = i - (uint32_t)n * SEGMENT;
+    int32_t here = seg[k], next = k ? seg[k - 1] : here;
+    return here + (((next - here) * (int32_t)((pos >> 8) & 0xff)) >> 8);
+  }
+  while (a->decoded < at + 2 && a->decoded < a->length) {
+    a->before = a->after;
+    a->after = adpcm_decode(a);
+  }
+  return a->before + (((a->after - a->before) * (int32_t)((pos >> 8) & 0xff)) >> 8);
+}
+
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
   uint32_t low_base, high_base;
@@ -233,6 +403,9 @@ typedef struct {
   int plain; /* an audition: no recorded pitch */
   const int8_t *sample; /* B: its drum, position in Q16 source samples */
   uint32_t sample_pos, sample_end, sample_step;
+  int spoken;      /* B, playing a number from time_voice.h instead of its drum */
+  adpcm_t speech;
+  adpcm_segment_t backwards; /* speech's segments, when it plays backwards */
   int filter_mode;
   int32_t filter_coef, filter_low, filter_band;
 } voice_t;
@@ -270,13 +443,14 @@ static int saving;
 static int write_held;
 static volatile int supply_mv;
 
-/* The talking clock: a list of words that audio_render plays in turn, after a wait timed so the
- * beep at the end falls on the time announced. talk_start fills it in and sets active last;
- * audio_render clears active when the last word has played. */
-#define TALK_WORDS 14
-/* The longest a pause between words stretches to; the rest of the time to spare goes before the
- * beep. */
-#define TALK_GAP_MAX_MS 1000
+/* The talking clock: a list of words that audio_render plays in turn, then the beep, timed so the
+ * beep falls on the time announced. talk_start fills it in and sets active last; audio_render
+ * clears active when the beep is done. */
+#define TALK_WORDS 12
+/* The longest a pause between words stretches to; past that, the words slow down. */
+#define TALK_GAP_MAX_MS 800
+#define TALK_BEEP_SAMPLES (SAMPLE_RATE / 2) /* half a second of three DTMF keys at once */
+#define TALK_BEEP_FADE (SAMPLE_RATE / 200) /* 5ms each end, so it doesn't click */
 #define TALK_SHOW_MS 1000 /* the time stays on the LCD this long after the beep */
 static int talk_show_ms;
 #define TALK_STEP ((((uint32_t)TV_RATE << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE) /* Q16 source a sample */
@@ -285,16 +459,51 @@ static struct {
   volatile int active;
   uint8_t word[TALK_WORDS];
   uint32_t gap[TALK_WORDS]; /* output samples of silence after each */
+  uint16_t fixed;           /* a bit per word whose pause after it doesn't stretch */
   int count, next;
   uint32_t wait;               /* output samples of silence before the next word */
+  uint32_t step;               /* Q16 source samples an output sample: TALK_STEP or slower */
+  uint32_t beep_left;          /* output samples of beep still to play */
+  uint32_t beep_phase[6], beep_step[6];
   int playing;                 /* a word is under way */
-  const uint8_t *data;
-  uint32_t length, pos;        /* the word's length in source samples; where we are, in Q16 */
-  uint32_t decoded;            /* source samples decoded so far */
-  int32_t predictor, index;    /* ADPCM state */
-  int32_t before, after;       /* the source samples either side of pos */
+  adpcm_t word_clip;
+  uint32_t pos;                /* where we are in the word, in Q16 source samples */
   uint32_t at;                 /* the time announced, in seconds since midnight */
 } talk;
+
+/* Effects: each side's patterns have an effects track, a number a step: 0 for none, or 1-15.
+ * FX + a number plays that effect on the current side while held, over whatever the track says;
+ * FX + 16 plays none. Recording (write mode or write held, while playing) writes it to each step
+ * that passes, 16 clearing them. What each effect does depends on the instrument. */
+#define FX_OFF 16 /* the key that means no effect */
+#define FX_SPEAK 1 /* B: each key says its number instead of playing its sample */
+#define FX_PHRASE 2 /* B: each key says a phrase from tv_fx[1], where it has one */
+#define FX_SPEAK_BACKWARDS 3 /* B: as FX_SPEAK and FX_PHRASE, played backwards */
+#define FX_PHRASE_BACKWARDS 4
+static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
+static int live_fx_key = -1;
+
+static int fx_get(int inst, int pattern, int at)
+{
+  return store.fx[inst][pattern][at / 4] >> (4 * (at % 4)) & 0xf;
+}
+
+static void fx_set(int inst, int pattern, int at, int value)
+{
+  uint16_t *word = &store.fx[inst][pattern][at / 4];
+  *word = (uint16_t)((*word & ~(0xfU << (4 * (at % 4)))) | ((unsigned)value << (4 * (at % 4))));
+}
+
+/* The effect on a side now: what FX + a number is playing on the current side, or else the
+ * track's, while that side plays. */
+static int fx_now(int inst)
+{
+  int live = live_fx;
+  if (live && inst == instrument) {
+    return live == FX_OFF ? 0 : live;
+  }
+  return sides[inst].playing ? fx_get(inst, sides[inst].pattern, step) : 0;
+}
 
 /* Where playback is, in animation points and 1/256ths towards the next. Swing stretches steps,
  * so this uses the current step's actual length. Called with audio's interrupt level or masked. */
@@ -347,7 +556,7 @@ static void animate_voice(voice_t *v, int snap)
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
   uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->sample_step = (kit_step[v->sound] * ratio) >> 16;
+    v->sample_step = ((v->spoken ? TALK_STEP : kit_step[v->sound]) * ratio) >> 16;
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
@@ -414,32 +623,9 @@ static int length_percent(int value, int inst, int s)
 }
 
 /* A word's length in output samples: as long as talk_render takes over it. */
-static uint32_t talk_samples(int word)
+static uint32_t talk_samples(int word, uint32_t step)
 {
-  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + TALK_STEP - 1) / TALK_STEP;
-}
-
-static int32_t talk_decode(void)
-{
-  uint8_t byte = talk.data[talk.decoded >> 1];
-  int code = talk.decoded & 1 ? byte >> 4 : byte & 15;
-  int32_t step = tv_step[talk.index], delta = step >> 3;
-
-  talk.decoded++;
-  if (code & 4) {
-    delta += step;
-  }
-  if (code & 2) {
-    delta += step >> 1;
-  }
-  if (code & 1) {
-    delta += step >> 2;
-  }
-  talk.predictor += code & 8 ? -delta : delta;
-  talk.predictor = talk.predictor > 32767 ? 32767 : (talk.predictor < -32768 ? -32768 : talk.predictor);
-  talk.index += tv_index[code & 7];
-  talk.index = talk.index > 88 ? 88 : (talk.index < 0 ? 0 : talk.index);
-  return talk.predictor;
+  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + step - 1) / step;
 }
 
 /* The talking clock's next output sample, from audio_render. */
@@ -452,30 +638,32 @@ static int32_t talk_render(void)
     talk.wait--;
     return 0;
   }
-  if (!talk.playing) {
-    if (talk.next >= talk.count) {
+  if (!talk.playing && talk.next >= talk.count) {
+    if (talk.beep_left == 0) {
       talk.active = 0;
       return 0;
     }
-    int word = talk.word[talk.next];
-    talk.data = tv_data + tv_clip[word].offset;
-    talk.length = tv_clip[word].samples;
+    uint32_t total = TALK_BEEP_SAMPLES, done = total - talk.beep_left--;
+    int32_t sum = 0, env = TALK_BEEP_FADE;
+    for (int i = 0; i < 6; i++) {
+      sum += sine_table[talk.beep_phase[i] >> 24];
+      talk.beep_phase[i] += talk.beep_step[i];
+    }
+    if (done < TALK_BEEP_FADE) {
+      env = (int32_t)done;
+    } else if (talk.beep_left < TALK_BEEP_FADE) {
+      env = (int32_t)talk.beep_left;
+    }
+    return sum / 24 * env / TALK_BEEP_FADE; /* six sines, at most a drum voice's level */
+  }
+  if (!talk.playing) {
+    adpcm_start(&talk.word_clip, talk.word[talk.next]);
     talk.pos = 0;
-    talk.decoded = 0;
-    talk.predictor = talk.index = 0;
-    talk.before = talk_decode();
-    talk.after = talk_decode();
     talk.playing = 1;
   }
-  uint32_t at = talk.pos >> 16;
-  while (talk.decoded < at + 2 && talk.decoded < talk.length) {
-    talk.before = talk.after;
-    talk.after = talk_decode();
-  }
-  int32_t frac = (int32_t)((talk.pos >> 8) & 0xff);
-  int32_t out = talk.before + (((talk.after - talk.before) * frac) >> 8);
-  talk.pos += TALK_STEP;
-  if ((talk.pos >> 16) + 1 >= talk.length) {
+  int32_t out = adpcm_at(&talk.word_clip, talk.pos);
+  talk.pos += talk.step;
+  if ((talk.pos >> 16) + 1 >= talk.word_clip.length) {
     talk.playing = 0;
     talk.wait = talk.gap[talk.next];
     talk.next++;
@@ -483,79 +671,148 @@ static int32_t talk_render(void)
   return out >> TALK_SHIFT;
 }
 
-int16_t audio_render(void)
+/* A drum's next n samples, added to acc. Its state lives in locals meanwhile, since acc could
+ * otherwise alias it and force a reload every sample. */
+static void render_drum(voice_t *v, int32_t *acc, int n)
 {
-  static int control;
-  int32_t mix = 0, part[STORE_LAYERS] = { 0, 0 };
+  uint32_t left = v->samples_left, pos = v->sample_pos, step = v->sample_step, end = v->sample_end;
+  int32_t amp = v->amp, low = v->filter_low, band = v->filter_band, coef = v->filter_coef;
+  int mode = v->filter_mode, spoken = v->spoken;
+  const int8_t *sample = v->sample;
+  adpcm_t *speech = &v->speech;
+  uint32_t fade_span = step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE);
 
-  samples_into_step++;
-  sample_clock++;
-  if (++control >= CONTROL_SAMPLES) {
-    control = 0;
-    for (int i = 0; i < VOICES; i++) {
-      if (voices[i].samples_left > 0 || voices[i].amp > 0) {
-        animate_voice(&voices[i], 0);
+  for (int k = 0; k < n; k++) {
+    if (left > 0) {
+      left--;
+      if (amp < VOICE_AMP) {
+        amp += VOICE_FADE_PER_SAMPLE;
       }
+    } else if (amp > 0) {
+      amp -= VOICE_FADE_PER_SAMPLE;
+    } else {
+      break;
+    }
+    uint32_t at = pos >> 16;
+    if (at + 1 >= end) {
+      left = 0;
+      amp = 0;
+      v->held = 0;
+      break;
+    }
+    /* Fade out just before the end, which a trim can put mid-waveform. */
+    if (((end << 16) - pos) <= fade_span) {
+      left = 0;
+    }
+    int32_t blend;
+    if (spoken) {
+      blend = adpcm_at(speech, pos);
+    } else {
+      int32_t a = sample[at], b = sample[at + 1];
+      blend = a * 256 + (b - a) * (int32_t)((pos >> 8) & 0xff);
+    }
+    if (mode != FILTER_OFF) {
+      /* Chamberlin state variable filter, at half level for headroom in its resonance. */
+      int32_t in = blend >> 1;
+      low += (coef * band) >> 15;
+      int32_t high = in - low - ((FILTER_DAMP * band) >> 15);
+      band += (coef * high) >> 15;
+      blend = (mode == FILTER_LOW ? low : high) * 2;
+    }
+    acc[k] += (blend * amp) >> 15;
+    if (!(spoken && speech->warming)) {
+      pos += step;
     }
   }
+  v->samples_left = left;
+  v->sample_pos = pos;
+  v->amp = amp;
+  v->filter_low = low;
+  v->filter_band = band;
+}
 
+/* A tone's next n samples, added to acc. */
+static void render_tone(voice_t *v, int32_t *acc, int n)
+{
+  uint32_t left = v->samples_left, low = v->low_phase, high = v->high_phase;
+  uint32_t low_step = v->low_step, high_step = v->high_step;
+  int32_t amp = v->amp;
+
+  for (int k = 0; k < n; k++) {
+    if (left > 0) {
+      left--;
+      if (amp < VOICE_AMP) {
+        amp += VOICE_FADE_PER_SAMPLE;
+      }
+    } else if (amp > 0) {
+      amp -= VOICE_FADE_PER_SAMPLE;
+    } else {
+      break;
+    }
+    int32_t tone = (sine_table[low >> 24] + sine_table[high >> 24]) / 2;
+    acc[k] += (tone * amp) >> 15;
+    low += low_step;
+    high += high_step;
+  }
+  v->samples_left = left;
+  v->amp = amp;
+  v->low_phase = low;
+  v->high_phase = high;
+}
+
+/* A block of output, a voice at a time: per sample, everything around the voices cost more than
+ * the voices did, a third of the CPU before playing anything. */
+void audio_render_block(int16_t *out, int n)
+{
+  static int32_t part[STORE_LAYERS][AUDIO_BLOCK];
+  int32_t level_peak[STORE_LAYERS] = { peak[0], peak[1] }, gain[STORE_LAYERS] = { mix_gain[0], mix_gain[1] };
+
+  samples_into_step += n;
+  sample_clock += n;
+  for (int i = 0; i < VOICES; i++) { /* the animated pitches and filters, a block at a time */
+    if (voices[i].samples_left > 0 || voices[i].amp > 0) {
+      animate_voice(&voices[i], 0);
+    }
+  }
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    for (int k = 0; k < n; k++) {
+      part[inst][k] = 0;
+    }
+  }
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
-    if (v->samples_left > 0) {
-      v->samples_left--;
-      if (v->amp < VOICE_AMP) {
-        v->amp += VOICE_FADE_PER_SAMPLE;
-      }
-    } else if (v->amp > 0) {
-      v->amp -= VOICE_FADE_PER_SAMPLE;
-    } else {
+    if (v->samples_left == 0 && v->amp <= 0) {
       continue;
     }
     if (v->instrument == INSTRUMENT_DRUMS) {
-      uint32_t at = v->sample_pos >> 16;
-      if (at + 1 >= v->sample_end) {
-        v->samples_left = 0;
-        v->amp = 0;
-        v->held = 0;
-        continue;
-      }
-      /* Fade out just before the end, which a trim can put mid-waveform. */
-      if (((v->sample_end << 16) - v->sample_pos) <= v->sample_step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE)) {
-        v->samples_left = 0;
-      }
-      int32_t a = v->sample[at], b = v->sample[at + 1];
-      int32_t blend = a * 256 + (b - a) * (int32_t)((v->sample_pos >> 8) & 0xff);
-      if (v->filter_mode != FILTER_OFF) {
-        /* Chamberlin state variable filter, at half level for headroom in its resonance. */
-        int32_t in = blend >> 1;
-        v->filter_low += (v->filter_coef * v->filter_band) >> 15;
-        int32_t high = in - v->filter_low - ((FILTER_DAMP * v->filter_band) >> 15);
-        v->filter_band += (v->filter_coef * high) >> 15;
-        blend = (v->filter_mode == FILTER_LOW ? v->filter_low : high) * 2;
-      }
-      part[INSTRUMENT_DRUMS] += (blend * v->amp) >> 15;
-      v->sample_pos += v->sample_step;
-      continue;
+      render_drum(v, part[INSTRUMENT_DRUMS], n);
+    } else {
+      render_tone(v, part[INSTRUMENT_TONES], n);
     }
-    int32_t tone = (sine_table[v->low_phase >> 24] + sine_table[v->high_phase >> 24]) / 2;
-    part[INSTRUMENT_TONES] += (tone * v->amp) >> 15;
-    v->low_phase += v->low_step;
-    v->high_phase += v->high_step;
   }
-  for (int inst = 0; inst < STORE_LAYERS; inst++) {
-    part[inst] = (part[inst] * mix_gain[inst]) >> 8;
-    int32_t level = part[inst] < 0 ? -part[inst] : part[inst];
-    /* The +1 lets it fall the last bit of the way, which the shift alone never would. */
-    peak[inst] = level > peak[inst] ? level : peak[inst] - (peak[inst] >> PEAK_DECAY_SHIFT) - (peak[inst] > 0);
-    mix += part[inst];
+  int talking = talk.active;
+  for (int k = 0; k < n; k++) {
+    int32_t mix = 0;
+    for (int inst = 0; inst < STORE_LAYERS; inst++) {
+      int32_t p = (part[inst][k] * gain[inst]) >> 8;
+      int32_t level = p < 0 ? -p : p, was = level_peak[inst];
+      /* The +1 lets it fall the last bit of the way, which the shift alone never would. */
+      level_peak[inst] = level > was ? level : was - (was >> PEAK_DECAY_SHIFT) - (was > 0);
+      mix += p;
+    }
+    if (talking) {
+      mix += talk_render();
+    }
+    out[k] = (int16_t)(mix > 32767 ? 32767 : (mix < -32768 ? -32768 : mix));
   }
-  mix += talk_render();
-  return (int16_t)(mix > 32767 ? 32767 : (mix < -32768 ? -32768 : mix));
+  peak[0] = level_peak[0];
+  peak[1] = level_peak[1];
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
  * A drum plays from and to these points in kit_data. */
-static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to)
+static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip,
+                           int backwards)
 {
   static int oldest;
   int use = -1;
@@ -575,8 +832,18 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   v->instrument = inst;
   v->plain = plain;
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->sample = &kit_data[from];
-    v->sample_end = to - from;
+    v->spoken = clip >= 0;
+    if (v->spoken) {
+      if (backwards) {
+        adpcm_start_backwards(&v->speech, clip, v->backwards);
+      } else {
+        adpcm_start(&v->speech, clip);
+      }
+      v->sample_end = v->speech.length;
+    } else {
+      v->sample = &kit_data[from];
+      v->sample_end = to - from;
+    }
     v->sample_pos = 0;
     v->filter_low = v->filter_band = 0;
   } else {
@@ -600,7 +867,13 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
 
 static void start_voice_on(int inst, int s, int held)
 {
-  start_voice_at(inst, s, held, 0, region_start[s], region_end[s]);
+  int clip = -1;
+  int fx = fx_now(inst), backwards = fx == FX_SPEAK_BACKWARDS || fx == FX_PHRASE_BACKWARDS;
+  int row = fx == FX_SPEAK || fx == FX_SPEAK_BACKWARDS ? 0 : (fx == FX_PHRASE || fx == FX_PHRASE_BACKWARDS ? 1 : -1);
+  if (inst == INSTRUMENT_DRUMS && row >= 0 && tv_fx[row][s] != TV_NONE) {
+    clip = tv_fx[row][s]; /* FX_SPEAK: key 1 says "one" */
+  }
+  start_voice_at(inst, s, held, 0, region_start[s], region_end[s], clip, backwards);
 }
 
 /* A finger plays the current instrument. */
@@ -1024,14 +1297,12 @@ static uint32_t talk_build(uint32_t at)
   uint32_t gap = TV_GAP_SAMPLES * SAMPLE_RATE / TV_RATE, length = 0;
 
   talk.count = 0;
+  talk.fixed = 0;
 #define SAY(w, after) (talk.word[talk.count] = (uint8_t)(w), talk.gap[talk.count++] = (after))
-  SAY(TV_AT_THE_TONE, gap);
-  SAY(TV_THE_TIME, gap);
-  SAY(TV_WILL_BE, gap);
+  SAY(TV_INTRO, gap);
   SAY(tv_neutral[hours ? hours : 12], gap);
   if (minutes == 0) {
-    SAY(TV_N0, gap); /* until there's an "o'clock" */
-    SAY(TV_F0, gap);
+    SAY(TV_OCLOCK, gap);
   } else if (minutes < 10) {
     SAY(TV_N0, gap); /* "oh" */
     SAY(tv_falling[minutes], gap);
@@ -1042,56 +1313,91 @@ static uint32_t talk_build(uint32_t at)
     SAY(tv_falling[minutes % 10], gap);
   }
   if (seconds == 0) {
-    SAY(TV_N0, gap); /* until there's an "exactly" */
-    SAY(TV_F0, gap);
+    SAY(TV_EXACTLY, gap);
   } else {
-    SAY(TV_AND, gap);
+    talk.fixed |= (uint16_t)(1U << talk.count);
+    SAY(TV_AND, talk_samples(TV_AND, TALK_STEP) / 2); /* a short catch before the seconds */
     SAY(tv_neutral[seconds], gap);
     SAY(TV_SECONDS, gap);
   }
 #undef SAY
   for (int i = 0; i < talk.count; i++) {
-    length += talk_samples(talk.word[i]) + talk.gap[i];
+    length += talk_samples(talk.word[i], TALK_STEP) + talk.gap[i];
   }
-  talk.word[talk.count] = TV_BEEP;
-  talk.gap[talk.count++] = 0;
   return length;
 }
 
 /* Announce the next ten-second mark there's time to say, starting at once: the pauses between
- * words stretch evenly, up to TALK_GAP_MAX_MS, and the one before the beep takes the rest, so the
- * beep lands on it. */
+ * words stretch evenly up to TALK_GAP_MAX_MS, and past that the words slow down, so the beep lands
+ * on it. */
 static void talk_start(void)
 {
   talk.active = 0;
   clock_update();
   uint32_t now = clock_seconds, into = now % 10 * LF_HZ + clock_ticks; /* RTC ticks into this ten */
+  uint32_t at, spare;
 
   for (uint32_t tens = 1;; tens++) {
-    uint32_t at = (now - now % 10 + 10 * tens) % 86400U;
-    uint32_t length = talk_build(at);
-    uint32_t length_ticks = (uint32_t)((uint64_t)length * LF_HZ / SAMPLE_RATE);
+    at = (now - now % 10 + 10 * tens) % 86400U;
+    uint32_t length_ticks = (uint32_t)((uint64_t)talk_build(at) * LF_HZ / SAMPLE_RATE);
     uint32_t mark = tens * 10 * LF_HZ;
     if (mark >= into + length_ticks) {
-      talk.at = at;
-      talk.next = 0;
-      talk.playing = 0;
-      uint32_t spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
-      uint32_t gaps = (uint32_t)talk.count - 1; /* between each word and the next */
-      uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000);
-      uint32_t share = spare / gaps, left = spare;
-      for (uint32_t i = 0; i + 1 < gaps; i++) {
-        uint32_t add = talk.gap[i] + share > cap ? (cap > talk.gap[i] ? cap - talk.gap[i] : 0) : share;
-        talk.gap[i] += add;
-        left -= add;
-      }
-      talk.gap[gaps - 1] += left; /* before the beep */
-      talk.wait = 0;
-      __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
-      talk.active = 1;
-      return;
+      spare = (uint32_t)((uint64_t)(mark - into - length_ticks) * SAMPLE_RATE / LF_HZ);
+      break;
     }
   }
+
+  /* Stretch the pauses, each after a word, the last before the beep, except the fixed ones. */
+  uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000), pauses = 0;
+  for (int i = 0; i < talk.count; i++) {
+    pauses += !(talk.fixed & (1U << i));
+  }
+  uint32_t share = spare / pauses, left = spare;
+  for (int i = 0; i < talk.count; i++) {
+    uint32_t room = talk.fixed & (1U << i) ? 0 : cap > talk.gap[i] ? cap - talk.gap[i] : 0;
+    uint32_t add = share < room ? share : room;
+    talk.gap[i] += add;
+    left -= add;
+  }
+  /* Then slow the words to take up what's left, and put any rounding in the last pause. */
+  talk.step = TALK_STEP;
+  if (left > 0) {
+    uint32_t words = 0, slowed = 0;
+    for (int i = 0; i < talk.count; i++) {
+      words += talk_samples(talk.word[i], TALK_STEP);
+    }
+    talk.step = (uint32_t)((uint64_t)TALK_STEP * words / (words + left));
+    for (int i = 0; i < talk.count; i++) {
+      slowed += talk_samples(talk.word[i], talk.step);
+    }
+    int32_t rest = (int32_t)(words + left) - (int32_t)slowed;
+    uint32_t *last = &talk.gap[talk.count - 1];
+    *last = rest < 0 && (uint32_t)-rest > *last ? 0 : *last + rest;
+  }
+
+  /* The beep: three different DTMF keys at once. */
+  static uint32_t seed;
+  uint16_t chosen = 0;
+  for (int k = 0; k < 3;) {
+    seed = seed * 1664525U + 1013904223U + RTC->CNT;
+    int key = (int)(seed >> 16) % SOUNDS;
+    if (chosen & (1U << key)) {
+      continue;
+    }
+    chosen |= (uint16_t)(1U << key);
+    talk.beep_step[2 * k] = low_steps[key];
+    talk.beep_step[2 * k + 1] = high_steps[key];
+    talk.beep_phase[2 * k] = talk.beep_phase[2 * k + 1] = 0;
+    k++;
+  }
+  talk.beep_left = TALK_BEEP_SAMPLES;
+
+  talk.at = at;
+  talk.next = 0;
+  talk.playing = 0;
+  talk.wait = 0;
+  __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
+  talk.active = 1;
 }
 
 static int message_sync = -1; /* showing SY<n> instead of a number */
@@ -1201,6 +1507,9 @@ static void copy_pattern(int from, int to)
   for (int i = 0; i < STEPS; i++) {
     patterns[to][i] = patterns[from][i];
   }
+  for (int g = 0; g < STORE_FX_GROUPS; g++) {
+    store.fx[instrument][to][g] = store.fx[instrument][from][g];
+  }
   show_message(automation_copy_pattern(from, to, instrument) ? 962 : to + 1);
 }
 
@@ -1209,11 +1518,20 @@ static void erase_pattern(int p)
   for (int i = 0; i < STEPS; i++) {
     patterns[p][i] = 0;
   }
+  for (int g = 0; g < STORE_FX_GROUPS; g++) {
+    store.fx[instrument][p][g] = 0;
+  }
   automation_clear_pattern(p, instrument);
 }
 
 static void number_key(int key, uint32_t held, int *write_used, int *chain_started)
 {
+  if (held & KEY_FX) {
+    live_fx = key + 1;
+    live_fx_key = key;
+    show_message(key + 1);
+    return;
+  }
   if ((held & KEY_SOUND) && (held & KEY_PATTERN)) {
     return; /* switching instrument */
   }
@@ -1453,7 +1771,7 @@ static void draw_frame(void)
 #else
   lcd_cell(CELL_O, 1); /* the disco ball */
   lcd_cell(CELL_PLAY, playing);
-  lcd_cell(CELL_BUBBLE, write_mode || write_held);
+  lcd_cell(CELL_WRITE, write_mode || write_held);
   lcd_cell(CELL_ARROW, saving);
   lcd_cell(CELL_HIPHOP, bpm < 100);
   lcd_cell(CELL_DISCO, bpm >= 100 && bpm < 130);
@@ -1672,7 +1990,7 @@ static void trim_audition(int s, int knob)
   } else if (knob == 1 && to - from > AUDITION_SAMPLES(s)) {
     from = to - AUDITION_SAMPLES(s);
   }
-  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to);
+  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to, -1, 0);
 }
 
 static void trim_poll(void)
@@ -1975,6 +2293,10 @@ int main(void)
 
     for (int i = 0; i < 16; i++) {
       if (released & (1UL << i)) {
+        if (i == live_fx_key) {
+          live_fx = 0;
+          live_fx_key = -1;
+        }
         release_voice(i);
         record_live_release(i);
         for (int a = 0; a < AUTO_PARAMS; a++) {
@@ -1988,6 +2310,18 @@ int main(void)
     }
     if (pressed & KEY_PATTERN) {
       chain_started = 0;
+    }
+    if (released & KEY_FX) {
+      live_fx = 0;
+      live_fx_key = -1;
+    }
+    /* FX + a number records onto each step it's held over, in write mode or holding write. */
+    if (live_fx && cur.playing && (write_mode || (keys & KEY_WRITE))) {
+      int value = live_fx == FX_OFF ? 0 : live_fx;
+      if (fx_get(instrument, cur.pattern, step) != value) {
+        fx_set(instrument, cur.pattern, step, value);
+      }
+      write_used |= (keys & KEY_WRITE) != 0;
     }
     int combo = (keys & KEY_SOUND) && (keys & KEY_PATTERN);
     if (pressed & KEY_PLAY) {
@@ -2107,7 +2441,7 @@ int main(void)
 
     /* On B, holding sound alone, the knobs trim the selected sound. */
     int trimming = instrument == INSTRUMENT_DRUMS && (keys & KEY_SOUND)
-                   && !(keys & (KEY_BPM | KEY_PATTERN | KEY_WRITE));
+                   && !(keys & (KEY_BPM | KEY_PATTERN | KEY_WRITE | KEY_FX));
     trim_mode = trimming;
     if (!trimming) {
       trim.key = -1;
@@ -2125,7 +2459,7 @@ int main(void)
     /* On B, holding sample keys, the knobs play onto those sounds once really turned, and record
      * too with write held while playing. */
     uint32_t numbers = keys & 0xffffU;
-    int tweaking = instrument == INSTRUMENT_DRUMS && numbers && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN));
+    int tweaking = instrument == INSTRUMENT_DRUMS && numbers && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX));
     int tweak_records = tweaking && playing && (keys & KEY_WRITE);
     static int tweak_start[AUTO_PARAMS], tweak_live[AUTO_PARAMS];
     static uint16_t tweak_cleared[AUTO_PARAMS]; /* sounds whose lane this hold has cleared */
@@ -2181,7 +2515,7 @@ int main(void)
     }
     tweak_was = tweaking;
 
-    if (playing && !trimming && !tweaking && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN))
+    if (playing && !trimming && !tweaking && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX))
         && (write_mode || (keys & KEY_WRITE))) {
       static int record_ms;
       if (++record_ms >= KNOB_MS) {

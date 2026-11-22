@@ -97,12 +97,12 @@
 #define CELL_QUESTION 3, 30
 #define CELL_RING 0, 17
 #define CELL_SPIRAL 1, 17
-#define CELL_STOP 3, 3
 #define CELL_SWEAT1 1, 13
 #define CELL_SWEAT2 2, 13
 #define CELL_SWEAT3 3, 13
 #define CELL_SWIRL 2, 2
 #define CELL_TENCHO 2, 17
+#define CELL_WRITE 3, 3
 #define CELL_Z1 2, 15
 #define CELL_Z2 1, 15
 

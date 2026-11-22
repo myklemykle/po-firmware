@@ -34,8 +34,11 @@ extern volatile uint32_t audio_codec_mailbox;
  * the time in samples (SAMPLE_RATE) since audio started. The program may define it. */
 void audio_sync_pulse(uint32_t at);
 
-/* The program supplies this. It's called per sample, in batches, from PendSV. */
+/* The program supplies one of these, called from PendSV: audio_render per sample, or
+ * audio_render_block for a block of AUDIO_BLOCK samples at once, which saves per-sample overhead. */
+#define AUDIO_BLOCK 64 /* samples: 1.4ms */
 int16_t audio_render(void);
+void audio_render_block(int16_t *out, int n);
 
 /* Interrupt priorities: the I2S DMA, the LED scan's timed pulses, then audio_render in batches,
  * then anything an app adds, such as a step clock. Anything audio_render shares with lower
