@@ -108,11 +108,11 @@ SEG lines used: 0, 1, 2, 3, 12, 13, 15, 17, 21, 22, 23, 24, 25, 26, 27, 28, 29, 
 | QUESTION | 3 | 30 | ? |
 | RING | 0 | 17 | Small ring, far left |
 | SPIRAL | 1 | 17 | Spiral, top left |
-| STOP | 3 | 3 | Stop square |
 | SWEAT1 | 1 | 13 | Mark by TENCHO, left |
 | SWEAT2 | 2 | 13 | Mark by TENCHO, middle |
 | SWEAT3 | 3 | 13 | Mark by TENCHO, right |
 | SWIRL | 2 | 2 | Swirl, top middle |
 | TENCHO | 2 | 17 | TENCHO |
+| WRITE | 3 | 3 | Write icon, a circle in a square |
 | Z1 | 2 | 15 | Big z |
 | Z2 | 1 | 15 | Small z |

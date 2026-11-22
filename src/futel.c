@@ -24,7 +24,8 @@
  *                        playing, it records onto each step it's held over, 16 clearing them.
  *                        Effects on B: 1 has each key say its number instead of its sample,
  *                        2 a phrase (17, 18, 19, 20, 30, 40, 50, "exactly", "dial 1",
- *                        "hang up", "try again", "party time"; keys 13-16 play as usual).
+ *                        "hang up", "try again", "party time"; keys 13-16 play as usual),
+ *                        3 and 4 the same played backwards.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -229,11 +230,15 @@ volatile struct {
 } sync_stats;
 
 /* Playing an ADPCM clip from time_voice.h at any speed: decoding runs forward as the position
- * passes samples, keeping the two either side of it to blend between. */
+ * passes samples, keeping the two either side of it to blend between. Backwards, it decodes a
+ * block at a time into block, from the clip's restart points, and reads that from the end. */
 typedef struct {
   const uint8_t *data;
   uint32_t length, decoded; /* in source samples */
   int32_t predictor, index, before, after;
+  int16_t *block;       /* backwards only: TV_MARK_EVERY + 1 samples from block_at */
+  uint32_t block_at;    /* the first sample in block, or length when none */
+  uint16_t marks;       /* the clip's first restart point */
 } adpcm_t;
 
 static int32_t adpcm_decode(adpcm_t *a)
@@ -265,14 +270,48 @@ static void adpcm_start(adpcm_t *a, int clip)
   a->length = tv_clip[clip].samples;
   a->decoded = 0;
   a->predictor = a->index = 0;
+  a->block = 0;
   a->before = adpcm_decode(a);
   a->after = adpcm_decode(a);
 }
 
-/* The sample at pos, Q16 source samples from the start, which only moves forward. */
+/* Play a clip with restart points backwards, decoding into block. */
+static void adpcm_start_backwards(adpcm_t *a, int clip, int16_t *block)
+{
+  a->data = tv_data + tv_clip[clip].offset;
+  a->length = tv_clip[clip].samples;
+  a->marks = tv_clip[clip].marks;
+  a->block = block;
+  a->block_at = a->length;
+}
+
+/* Source sample i of a clip played backwards. */
+static int32_t adpcm_backwards_sample(adpcm_t *a, uint32_t i)
+{
+  if (i < a->block_at || i > a->block_at + TV_MARK_EVERY) {
+    /* i - 1 is wanted next, so start the block a sample early when i begins one */
+    uint32_t mark = (i ? i - 1 : 0) / TV_MARK_EVERY;
+    a->block_at = mark * TV_MARK_EVERY;
+    a->decoded = a->block_at;
+    a->predictor = tv_mark_predictor[a->marks + mark];
+    a->index = tv_mark_index[a->marks + mark];
+    for (int k = 0; k <= TV_MARK_EVERY && a->decoded < a->length; k++) {
+      a->block[k] = (int16_t)adpcm_decode(a);
+    }
+  }
+  return a->block[i - a->block_at];
+}
+
+/* The sample at pos, Q16 source samples from the start, which only moves forward; backwards,
+ * from the end. */
 static int32_t adpcm_at(adpcm_t *a, uint32_t pos)
 {
   uint32_t at = pos >> 16;
+  if (a->block) {
+    uint32_t i = at < a->length ? a->length - 1 - at : 0;
+    int32_t here = adpcm_backwards_sample(a, i), next = i ? adpcm_backwards_sample(a, i - 1) : here;
+    return here + (((next - here) * (int32_t)((pos >> 8) & 0xff)) >> 8);
+  }
   while (a->decoded < at + 2 && a->decoded < a->length) {
     a->before = a->after;
     a->after = adpcm_decode(a);
@@ -295,6 +334,7 @@ typedef struct {
   uint32_t sample_pos, sample_end, sample_step;
   int spoken;      /* B, playing a number from time_voice.h instead of its drum */
   adpcm_t speech;
+  int16_t backwards[TV_MARK_EVERY + 1]; /* speech's block, when it plays backwards */
   int filter_mode;
   int32_t filter_coef, filter_low, filter_band;
 } voice_t;
@@ -367,6 +407,8 @@ static struct {
 #define FX_OFF 16 /* the key that means no effect */
 #define FX_SPEAK 1 /* B: each key says its number instead of playing its sample */
 #define FX_PHRASE 2 /* B: each key says a phrase from tv_fx[1], where it has one */
+#define FX_SPEAK_BACKWARDS 3 /* B: as FX_SPEAK and FX_PHRASE, played backwards */
+#define FX_PHRASE_BACKWARDS 4
 static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
 static int live_fx_key = -1;
 
@@ -635,7 +677,8 @@ int16_t audio_render(void)
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
  * A drum plays from and to these points in kit_data. */
-static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip)
+static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip,
+                           int backwards)
 {
   static int oldest;
   int use = -1;
@@ -657,7 +700,11 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   if (v->instrument == INSTRUMENT_DRUMS) {
     v->spoken = clip >= 0;
     if (v->spoken) {
-      adpcm_start(&v->speech, clip);
+      if (backwards) {
+        adpcm_start_backwards(&v->speech, clip, v->backwards);
+      } else {
+        adpcm_start(&v->speech, clip);
+      }
       v->sample_end = v->speech.length;
     } else {
       v->sample = &kit_data[from];
@@ -687,11 +734,12 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
 static void start_voice_on(int inst, int s, int held)
 {
   int clip = -1;
-  int fx = fx_now(inst);
-  if (inst == INSTRUMENT_DRUMS && (fx == FX_SPEAK || fx == FX_PHRASE) && tv_fx[fx - 1][s] != TV_NONE) {
-    clip = tv_fx[fx - 1][s]; /* FX_SPEAK: key 1 says "one" */
+  int fx = fx_now(inst), backwards = fx == FX_SPEAK_BACKWARDS || fx == FX_PHRASE_BACKWARDS;
+  int row = fx == FX_SPEAK || fx == FX_SPEAK_BACKWARDS ? 0 : (fx == FX_PHRASE || fx == FX_PHRASE_BACKWARDS ? 1 : -1);
+  if (inst == INSTRUMENT_DRUMS && row >= 0 && tv_fx[row][s] != TV_NONE) {
+    clip = tv_fx[row][s]; /* FX_SPEAK: key 1 says "one" */
   }
-  start_voice_at(inst, s, held, 0, region_start[s], region_end[s], clip);
+  start_voice_at(inst, s, held, 0, region_start[s], region_end[s], clip, backwards);
 }
 
 /* A finger plays the current instrument. */
@@ -1589,7 +1637,7 @@ static void draw_frame(void)
 #else
   lcd_cell(CELL_O, 1); /* the disco ball */
   lcd_cell(CELL_PLAY, playing);
-  lcd_cell(CELL_BUBBLE, write_mode || write_held);
+  lcd_cell(CELL_WRITE, write_mode || write_held);
   lcd_cell(CELL_ARROW, saving);
   lcd_cell(CELL_HIPHOP, bpm < 100);
   lcd_cell(CELL_DISCO, bpm >= 100 && bpm < 130);
@@ -1808,7 +1856,7 @@ static void trim_audition(int s, int knob)
   } else if (knob == 1 && to - from > AUDITION_SAMPLES(s)) {
     from = to - AUDITION_SAMPLES(s);
   }
-  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to, -1);
+  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to, -1, 0);
 }
 
 static void trim_poll(void)

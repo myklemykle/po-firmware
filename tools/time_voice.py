@@ -34,6 +34,7 @@ TARGET_RMS = 0.16  # of full scale, over the sounding part
 PEAK_MAX = 0.97
 GAP = 0.04  # seconds of silence between words: futel's TV_GAP_SAMPLES
 BEEP = 0.5  # seconds, for the preview: futel's TALK_BEEP_SAMPLES
+MARK_EVERY = 128  # samples between restart points, for the clips futel plays backwards
 
 STEP_TABLE = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -95,10 +96,13 @@ def normalize(x):
     return [v * gain for v in x]
 
 
-def adpcm(x):
-    """IMA ADPCM, two samples a byte, low nibble first. Starts from 0 at index 0."""
+def adpcm(x, marks=None):
+    """IMA ADPCM, two samples a byte, low nibble first. Starts from 0 at index 0. Appends the
+    decoder's state before every MARK_EVERY'th sample to marks, if given."""
     pred, index, out, nib = 0, 0, bytearray(), []
-    for v in x:
+    for i, v in enumerate(x):
+        if marks is not None and i % MARK_EVERY == 0:
+            marks.append((pred, index))
         s = max(-32768, min(32767, int(round(v * 32767))))
         step = STEP_TABLE[index]
         diff = s - pred
@@ -210,10 +214,15 @@ def main():
     fx[1] += [None] * (16 - len(fx[1]))
 
     data, lines = bytearray(), []
-    offsets = []
-    for name, x in clips:
+    offsets, marks, first_mark = [], [], []
+    backwards = {c for row in fx for c in row if c is not None}  # futel's effects 3 and 4
+    for i, (name, x) in enumerate(clips):
         offsets.append((len(data), len(x)))
-        data += adpcm(x)
+        first_mark.append(len(marks) if i in backwards else None)
+        data += adpcm(x, marks if i in backwards else None)
+    check = adpcm_decode(data[offsets[-1][0]:], offsets[-1][1]) if first_mark[-1] is not None else []
+    for k in range(1, len(check) // MARK_EVERY):  # each mark restarts decoding where it says
+        assert marks[first_mark[-1] + k][0] == check[k * MARK_EVERY - 1]
 
     if len(sys.argv) == 3 and sys.argv[1].count(":") == 2:  # preview: HH:MM:SS out.wav
         import wave
@@ -251,12 +260,23 @@ def main():
         "#define TV_NONE 0xFF",
         f"#define TV_GAP_SAMPLES {int(GAP * RATE)} /* between words */",
         f"#define TV_CLIPS {len(clips)}",
+        f"#define TV_MARK_EVERY {MARK_EVERY} /* samples between restart points */",
+        "#define TV_NO_MARKS 0xFFFF",
         "enum {",
     ]
     lines += [f"\tTV_{name} = {i}," for i, (name, _) in enumerate(clips)]
-    lines += ["};", "", "/* Each clip's offset in tv_data, in bytes, and length, in samples. */",
-              "static const struct { uint32_t offset; uint16_t samples; } tv_clip[TV_CLIPS] = {"]
-    lines += [f"\t{{ {o}, {n} }}, /* {name}: {n / RATE:.3f}s */" for (o, n), (name, _) in zip(offsets, clips)]
+    lines += ["};", "", "/* Each clip's offset in tv_data, in bytes, its length, in samples, and its first restart",
+              " * point in tv_mark_*, or TV_NO_MARKS. Restart point k is the decoder's predictor and index",
+              " * before sample k * TV_MARK_EVERY. */",
+              "static const struct { uint32_t offset; uint16_t samples, marks; } tv_clip[TV_CLIPS] = {"]
+    lines += [f"\t{{ {o}, {n}, {'TV_NO_MARKS' if m is None else m} }}, /* {name}: {n / RATE:.3f}s */"
+              for (o, n), (name, _), m in zip(offsets, clips, first_mark)]
+    lines += ["};", "", f"static const int16_t tv_mark_predictor[{len(marks)}] = {{"]
+    for i in range(0, len(marks), 12):
+        lines.append("\t" + " ".join(f"{p}," for p, _ in marks[i:i + 12]))
+    lines += ["};", f"static const uint8_t tv_mark_index[{len(marks)}] = {{"]
+    for i in range(0, len(marks), 24):
+        lines.append("\t" + " ".join(f"{x}," for _, x in marks[i:i + 24]))
     lines += ["};", ""]
     for label, table in (("neutral", neutral), ("falling", falling)):
         row = [str(table.get(n, "TV_NONE")) for n in range(51)]
@@ -279,7 +299,7 @@ def main():
     lines += ["};", ""]
     open(OUT, "w").write("\n".join(lines))
     total = sum(n for _, n in offsets)
-    print(f"{len(clips)} clips, {total / RATE:.2f}s, {len(data)} bytes")
+    print(f"{len(clips)} clips, {total / RATE:.2f}s, {len(data)} bytes, {len(marks)} restart points")
     unused = sorted(f for f in os.listdir(SRC) if f not in USED and not f.startswith("."))
     if unused:
         print("unused: " + "\n        ".join(unused))
