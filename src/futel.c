@@ -287,6 +287,7 @@ static struct {
   volatile int active;
   uint8_t word[TALK_WORDS];
   uint32_t gap[TALK_WORDS]; /* output samples of silence after each */
+  uint16_t fixed;           /* a bit per word whose pause after it doesn't stretch */
   int count, next;
   uint32_t wait;               /* output samples of silence before the next word */
   uint32_t step;               /* Q16 source samples an output sample: TALK_STEP or slower */
@@ -1043,6 +1044,7 @@ static uint32_t talk_build(uint32_t at)
   uint32_t gap = TV_GAP_SAMPLES * SAMPLE_RATE / TV_RATE, length = 0;
 
   talk.count = 0;
+  talk.fixed = 0;
 #define SAY(w, after) (talk.word[talk.count] = (uint8_t)(w), talk.gap[talk.count++] = (after))
   SAY(TV_INTRO, gap);
   SAY(tv_neutral[hours ? hours : 12], gap);
@@ -1062,7 +1064,8 @@ static uint32_t talk_build(uint32_t at)
     SAY(TV_N0, gap); /* until there's an "exactly" */
     SAY(TV_F0, gap);
   } else {
-    SAY(TV_AND, 0); /* run straight on into the seconds */
+    talk.fixed |= (uint16_t)(1U << talk.count);
+    SAY(TV_AND, talk_samples(TV_AND, TALK_STEP) / 2); /* a short catch before the seconds */
     SAY(tv_neutral[seconds], gap);
     SAY(TV_SECONDS, gap);
   }
@@ -1093,15 +1096,14 @@ static void talk_start(void)
     }
   }
 
-  /* Stretch the pauses, each after a word, the last before the beep. Words run straight on
-   * from one with no pause after it. */
+  /* Stretch the pauses, each after a word, the last before the beep, except the fixed ones. */
   uint32_t cap = (uint32_t)((uint64_t)TALK_GAP_MAX_MS * SAMPLE_RATE / 1000), pauses = 0;
   for (int i = 0; i < talk.count; i++) {
-    pauses += talk.gap[i] > 0;
+    pauses += !(talk.fixed & (1U << i));
   }
   uint32_t share = spare / pauses, left = spare;
   for (int i = 0; i < talk.count; i++) {
-    uint32_t room = talk.gap[i] == 0 ? 0 : cap > talk.gap[i] ? cap - talk.gap[i] : 0;
+    uint32_t room = talk.fixed & (1U << i) ? 0 : cap > talk.gap[i] ? cap - talk.gap[i] : 0;
     uint32_t add = share < room ? share : room;
     talk.gap[i] += add;
     left -= add;

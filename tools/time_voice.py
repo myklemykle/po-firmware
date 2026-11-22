@@ -157,7 +157,7 @@ def sequence(names, neutral, falling, hours, minutes, seconds):
     if seconds == 0:
         out += [("N0", GAP), ("F0", GAP)]  # until there's an "exactly"
     else:
-        out += [("AND", 0), (n(seconds), GAP), ("SECONDS", GAP)]
+        out += [("AND", "half"), (n(seconds), GAP), ("SECONDS", GAP)]
     return out
 
 
@@ -195,6 +195,8 @@ def main():
         for word, gap in sequence(names, neutral, falling, h, m, sec):
             i = names.index(word)
             o, count = offsets[i]
+            if gap == "half":  # half the word's own length, as before the seconds
+                gap = count / 2 / RATE
             pcm += adpcm_decode(data[o:], count) + [0] * int(gap * RATE)
         import random
         low, high = (697, 770, 852, 941), (1209, 1336, 1477, 1633)
