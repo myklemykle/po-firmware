@@ -828,7 +828,6 @@ void audio_render_block(int16_t *out, int n)
 static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip,
                            int backwards)
 {
-  static int oldest;
   int use = -1;
 
   __disable_irq();
@@ -837,9 +836,20 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
       use = i;
     }
   }
+  /* Otherwise a silent voice, and failing that the one that started longest ago: cutting off
+   * a voice clicks, so never one still sounding while another is free. */
+  for (int i = 0; use < 0 && i < VOICES; i++) {
+    if (voices[i].samples_left == 0 && voices[i].amp <= 0) {
+      use = i;
+    }
+  }
   if (use < 0) {
-    use = oldest;
-    oldest = (oldest + 1) % VOICES;
+    use = 0;
+    for (int i = 1; i < VOICES; i++) {
+      if ((int32_t)(voices[i].started_at - voices[use].started_at) < 0) {
+        use = i;
+      }
+    }
   }
   voice_t *v = &voices[use];
   v->sound = s;

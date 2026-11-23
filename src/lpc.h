@@ -36,6 +36,7 @@ extern const uint16_t lpc_gain_table[256]; /* -> Q12 */
 typedef struct {
   /* Where the values are now, set at each quarter-frame */
   int32_t quarter;            /* the timeline quarter they're for, or -1 */
+  uint32_t from, to;          /* the timeline positions that quarter covers: [from, to) */
   int16_t k[LPC_ORDER];       /* Q15 */
   int32_t pulse, hiss;        /* excitation levels, Q12 */
   uint32_t period;            /* Q16 samples, 0 for a hiss */
@@ -74,6 +75,7 @@ static inline void lpc_start(lpc_voice_t *v)
   }
   v->emph = 0;
   v->quarter = -1;
+  v->from = v->to = 0;
   v->phase = 0xffffffffUL; /* the first buzz pulse comes at once */
   v->noise = v->noise ? v->noise : 0x1234567UL;
   v->before = v->after = 0;
@@ -83,8 +85,13 @@ static inline void lpc_start(lpc_voice_t *v)
 /* The values at a timeline position: between the middles of the frames either side. */
 static inline void lpc_values(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at)
 {
+  if (at >= v->from && at < v->to) { /* still the same quarter: most samples, with no divide */
+    return;
+  }
   uint32_t from_middle = at > LPC_FRAME / 2 ? at - LPC_FRAME / 2 : 0;
   int32_t quarter = (int32_t)(from_middle / LPC_QUARTER);
+  v->from = quarter ? (uint32_t)quarter * LPC_QUARTER + LPC_FRAME / 2 : 0;
+  v->to = (uint32_t)(quarter + 1) * LPC_QUARTER + LPC_FRAME / 2;
   if (quarter == v->quarter) {
     return;
   }
@@ -116,15 +123,30 @@ static inline void lpc_values(lpc_voice_t *v, const lpc_frame_t *frames, uint32_
   }
 }
 
-#define LPC_LIMIT 32767 /* Q12: 8 times full scale, so the lattice's products stay in 32 bits */
+#define LPC_LIMIT 32767 /* Q12: 8 times full scale (16 bits), so the lattice's products stay in 32 bits */
 
+/* To 16 bits: on the PO one ssat instruction, where comparing would branch twice. */
 static inline int32_t lpc_clamp(int32_t x)
 {
-  return x > LPC_LIMIT ? LPC_LIMIT : (x < -LPC_LIMIT ? -LPC_LIMIT : x);
+#if defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7
+  int32_t r;
+  __asm__("ssat %0, #16, %1" : "=r"(r) : "r"(x));
+  return r;
+#else
+  return x > LPC_LIMIT ? LPC_LIMIT : (x < -LPC_LIMIT - 1 ? -LPC_LIMIT - 1 : x);
+#endif
 }
 
+/* The synthesizer is most of the PO's work while B talks, so it's built for speed where the rest
+ * is built for size. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define LPC_FAST __attribute__((noinline, optimize("O2", "unroll-loops")))
+#else
+#define LPC_FAST
+#endif
+
 /* One 8kHz sample, Q12, at timeline position `at`; the buzz runs pitch (Q16) times its speed. */
-static inline int32_t lpc_synth(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at,
+static LPC_FAST int32_t lpc_synth(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at,
                                 uint32_t pitch)
 {
   lpc_values(v, frames, frame_count, at);
