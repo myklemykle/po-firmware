@@ -1,0 +1,171 @@
+/* LPC speech, the Speak & Spell kind: futel's B kit stored as frames of a few numbers each, and
+ * resynthesized as it plays. Generated data in lpc_kit.h (tools/lpc_kit.py).
+ *
+ * A frame covers LPC_FRAME samples of the kit's 8kHz timeline and holds LPC_ORDER reflection
+ * coefficients (the vocal tract, as a lattice filter), a loudness, and a pitch: the period of the
+ * buzz in samples, or 0 for a hiss. Playing, the filter runs on pulses at that pitch, or on noise,
+ * and a little de-emphasis puts back the treble the encoder took out. Each frame describes the
+ * middle of its span; between those, the values glide in quarter-frame steps.
+ *
+ * Because sound is made, not replayed, pitch and speed come apart: the buzz can go up or down
+ * while the vowels stay where they are and the words keep their pace, and the words can go
+ * faster or slower without the voice changing.
+ *
+ * Header-only, so the host can build the same decoder (tools/lpc_render.c) to listen to it.
+ */
+#ifndef LPC_H
+#define LPC_H
+
+#include <stdint.h>
+
+#define LPC_ORDER 10
+#define LPC_RATE 8000
+#define LPC_FRAME 160 /* samples: 20ms */
+#define LPC_QUARTER (LPC_FRAME / 4)
+
+typedef struct {
+  int8_t k[LPC_ORDER]; /* reflection coefficients, as lpc_k_table indexes (-127 to 127) */
+  uint8_t gain;        /* lpc_gain_table index; 0 is silence */
+  uint8_t period;      /* the buzz's period in samples, 0 for a hiss */
+} lpc_frame_t;
+
+/* The tables come with the data, from lpc_kit.h. */
+extern const int16_t lpc_k_table[256];   /* index + 128 -> Q15 */
+extern const uint16_t lpc_gain_table[256]; /* -> Q12 */
+
+typedef struct {
+  /* Where the values are now, set at each quarter-frame */
+  int32_t quarter;            /* the timeline quarter they're for, or -1 */
+  int16_t k[LPC_ORDER];       /* Q15 */
+  int32_t pulse, hiss;        /* excitation levels, Q12 */
+  uint32_t period;            /* Q16 samples, 0 for a hiss */
+  /* The synthesizer */
+  int32_t b[LPC_ORDER + 1];   /* lattice state, Q12 */
+  int32_t emph;               /* de-emphasis state, Q12 */
+  uint32_t phase;             /* Q16 samples since the last pulse */
+  uint32_t noise;
+  int32_t before, after;      /* the last two samples made, to blend between */
+  uint32_t clock;             /* Q16: how far from `before` to `after` the output is */
+} lpc_voice_t;
+
+/* sqrt(n) in Q8, for the pulse level: a pulse every n samples carries a hiss's power over them. */
+static inline uint32_t lpc_sqrt_q8(uint32_t n)
+{
+  uint32_t x = n << 16, r = 0, bit = 1UL << 30;
+  while (bit > x) {
+    bit >>= 2;
+  }
+  while (bit) {
+    if (x >= r + bit) {
+      x -= r + bit;
+      r = (r >> 1) + bit;
+    } else {
+      r >>= 1;
+    }
+    bit >>= 2;
+  }
+  return r;
+}
+
+static inline void lpc_start(lpc_voice_t *v)
+{
+  for (int i = 0; i <= LPC_ORDER; i++) {
+    v->b[i] = 0;
+  }
+  v->emph = 0;
+  v->quarter = -1;
+  v->phase = 0xffffffffUL; /* the first buzz pulse comes at once */
+  v->noise = v->noise ? v->noise : 0x1234567UL;
+  v->before = v->after = 0;
+  v->clock = 0;
+}
+
+/* The values at a timeline position: between the middles of the frames either side. */
+static inline void lpc_values(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at)
+{
+  uint32_t from_middle = at > LPC_FRAME / 2 ? at - LPC_FRAME / 2 : 0;
+  int32_t quarter = (int32_t)(from_middle / LPC_QUARTER);
+  if (quarter == v->quarter) {
+    return;
+  }
+  v->quarter = quarter;
+  uint32_t n = (uint32_t)quarter / 4, w = (uint32_t)quarter % 4; /* w quarters of the way to n + 1 */
+  if (n >= frame_count) {
+    n = frame_count - 1;
+  }
+  const lpc_frame_t *a = &frames[n], *b = n + 1 < frame_count ? &frames[n + 1] : a;
+  for (int i = 0; i < LPC_ORDER; i++) {
+    int32_t ka = lpc_k_table[a->k[i] + 128], kb = lpc_k_table[b->k[i] + 128];
+    v->k[i] = (int16_t)(ka + (((kb - ka) * (int32_t)w) >> 2));
+  }
+  int32_t ga = lpc_gain_table[a->gain], gb = lpc_gain_table[b->gain];
+  int32_t gain = ga + (((gb - ga) * (int32_t)w) >> 2);
+  uint32_t period;
+  if (a->period && b->period) {
+    period = (uint32_t)((int32_t)a->period * 65536 + ((int32_t)b->period - (int32_t)a->period) * 16384 * (int32_t)w);
+  } else {
+    period = (uint32_t)(w >= 2 ? b->period : a->period) << 16;
+  }
+  v->period = period;
+  if (period) {
+    v->pulse = (int32_t)(((int64_t)gain * lpc_sqrt_q8(period >> 16)) >> 8);
+    v->hiss = 0;
+  } else {
+    v->pulse = 0;
+    v->hiss = (gain * 443) >> 8; /* sqrt(3): a uniform noise of this level carries the gain's power */
+  }
+}
+
+#define LPC_LIMIT 32767 /* Q12: 8 times full scale, so the lattice's products stay in 32 bits */
+
+static inline int32_t lpc_clamp(int32_t x)
+{
+  return x > LPC_LIMIT ? LPC_LIMIT : (x < -LPC_LIMIT ? -LPC_LIMIT : x);
+}
+
+/* One 8kHz sample, Q12, at timeline position `at`; the buzz runs pitch (Q16) times its speed. */
+static inline int32_t lpc_synth(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at,
+                                uint32_t pitch)
+{
+  lpc_values(v, frames, frame_count, at);
+  int32_t e;
+  if (v->period) {
+    v->phase += pitch;
+    if (v->phase >= v->period) {
+      v->phase = v->phase >= v->period * 2 ? 0 : v->phase - v->period;
+      e = v->pulse;
+    } else {
+      e = 0;
+    }
+  } else {
+    v->noise ^= v->noise << 13;
+    v->noise ^= v->noise >> 17;
+    v->noise ^= v->noise << 5;
+    e = (v->hiss * (int32_t)(int16_t)v->noise) >> 15;
+  }
+  int32_t f = lpc_clamp(e);
+  for (int j = LPC_ORDER - 1; j >= 0; j--) {
+    f = lpc_clamp(f - ((v->k[j] * v->b[j]) >> 15));
+    v->b[j + 1] = lpc_clamp(v->b[j] + ((v->k[j] * f) >> 15));
+  }
+  v->b[0] = f;
+  v->emph = lpc_clamp(f + v->emph - (v->emph >> 4)); /* 1 / (1 - 0.9375 z^-1) */
+  return v->emph;
+}
+
+/* The next output sample, as int16 times 256 would be (the kit's 8-bit samples' scale), with the
+ * synthesizer stepped on by `step` (Q16 8kHz samples an output sample) at timeline position `at`. */
+static inline int32_t lpc_next(lpc_voice_t *v, const lpc_frame_t *frames, uint32_t frame_count, uint32_t at,
+                               uint32_t step, uint32_t pitch)
+{
+  v->clock += step;
+  while (v->clock >= 0x10000UL) {
+    v->clock -= 0x10000UL;
+    v->before = v->after;
+    v->after = lpc_synth(v, frames, frame_count, at, pitch);
+  }
+  int32_t s = v->before + (((v->after - v->before) * (int32_t)(v->clock >> 4)) >> 12);
+  return s * 8; /* Q12 full scale to 32768 */
+}
+
+#endif

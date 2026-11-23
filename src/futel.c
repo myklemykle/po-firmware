@@ -52,15 +52,18 @@
  *   knobs, in write mode while playing
  *                        record the selected sound's parameters over the pattern. On A the left
  *                        knob sets note length, from 1/32 step to 8 steps, and the right bends
- *                        both tones up to an octave either way. On B the left is a filter, low-
- *                        pass left of center and high-pass right of it, and the right is speed,
- *                        up to an octave either way
+ *                        both tones up to an octave either way. On B, whose samples are LPC
+ *                        speech (lpc.h), the left is speed and the right pitch, each up to an
+ *                        octave either way: speed changes the words' pace without the voice,
+ *                        pitch the voice without the pace. Effects' spoken clips keep the old
+ *                        pair: the left a filter (low-pass left of center, high-pass right),
+ *                        the right speed
  *   knobs, holding write while playing
  *                        same, for every sound that's sounding
  *   numbers + knobs, on B
- *                        while playing, change those sounds' filter and speed as they play, for
+ *                        while playing, change those sounds' speed and pitch as they play, for
  *                        as long as the keys are held; with write held too, it records. While
- *                        stopped, set those sounds' own filter and speed, clearing the current
+ *                        stopped, set those sounds' own speed and pitch, clearing the current
  *                        pattern's recorded moves of whichever the knob sets, so the setting
  *                        holds over the whole pattern. Recorded moves in other patterns go up
  *                        and down from it. These save when the keys are let go
@@ -93,7 +96,8 @@
 
 #include "audio.h"
 #include "automation.h"
-#include "drum_kit.h"
+#include "drum_kit.h" /* the timeline: where each sound starts and ends */
+#include "lpc_kit.h"   /* and what plays along it */
 #include "filter_table.h"
 #include "fwinfo.h"
 #include "font_table.h"
@@ -176,7 +180,7 @@ enum { INSTRUMENT_TONES, INSTRUMENT_DRUMS };
 static volatile int instrument;
 #define HIFI_RATE (SAMPLE_RATE / 2) /* the kit's best rate, which trim speeds are tuned for */
 
-/* Where each drum plays from and to, in kit_data, in its own sounds' rate (kit_rate). */
+/* Where each drum plays from and to on the kit's timeline, in its own sounds' rate (kit_rate). */
 static uint32_t region_start[KIT_SOUNDS], region_end[KIT_SOUNDS];
 #define REGION_MIN(s) (kit_rate[s] / 100U) /* 10ms */
 #define AUDITION_SAMPLES(s) (kit_rate[s] * 6U / 10U) /* 600ms */
@@ -401,8 +405,10 @@ typedef struct {
   uint32_t started_at; /* sample_clock */
   int instrument;
   int plain; /* an audition: no recorded pitch */
-  const int8_t *sample; /* B: its drum, position in Q16 source samples */
+  uint32_t sample_from; /* B: where its drum starts on the kit's timeline; position in Q16 from there */
   uint32_t sample_pos, sample_end, sample_step;
+  lpc_voice_t lpc;      /* B: the drum's synthesizer */
+  uint32_t lpc_pitch;   /* its buzz, Q16 times as spoken */
   int spoken;      /* B, playing a number from time_voice.h instead of its drum */
   adpcm_t speech;
   adpcm_segment_t backwards; /* speech's segments, when it plays backwards */
@@ -556,11 +562,19 @@ static void animate_voice(voice_t *v, int snap)
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
   uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->sample_step = ((v->spoken ? TALK_STEP : kit_step[v->sound]) * ratio) >> 16;
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
     int value = smoothed(*filter);
+    if (!v->spoken) {
+      /* LPC: the right knob is the buzz's pitch, the left the words' speed, each up to an
+       * octave either way, and neither moves the other. */
+      v->lpc_pitch = ratio;
+      v->sample_step = (kit_step[v->sound] * pitch_ratio[value + 127]) >> 16;
+      v->filter_mode = FILTER_OFF;
+      return;
+    }
+    v->sample_step = (TALK_STEP * ratio) >> 16;
     if (value == 0) {
       v->filter_mode = FILTER_OFF;
       v->filter_low = v->filter_band = 0;
@@ -678,7 +692,8 @@ static void render_drum(voice_t *v, int32_t *acc, int n)
   uint32_t left = v->samples_left, pos = v->sample_pos, step = v->sample_step, end = v->sample_end;
   int32_t amp = v->amp, low = v->filter_low, band = v->filter_band, coef = v->filter_coef;
   int mode = v->filter_mode, spoken = v->spoken;
-  const int8_t *sample = v->sample;
+  uint32_t from = v->sample_from, synth_step = kit_step[v->sound], lpc_pitch = v->lpc_pitch;
+  lpc_voice_t *lpc = &v->lpc;
   adpcm_t *speech = &v->speech;
   uint32_t fade_span = step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE);
 
@@ -708,8 +723,7 @@ static void render_drum(voice_t *v, int32_t *acc, int n)
     if (spoken) {
       blend = adpcm_at(speech, pos);
     } else {
-      int32_t a = sample[at], b = sample[at + 1];
-      blend = a * 256 + (b - a) * (int32_t)((pos >> 8) & 0xff);
+      blend = lpc_next(lpc, lpc_frames, LPC_FRAMES, from + at, synth_step, lpc_pitch);
     }
     if (mode != FILTER_OFF) {
       /* Chamberlin state variable filter, at half level for headroom in its resonance. */
@@ -810,7 +824,7 @@ void audio_render_block(int16_t *out, int n)
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
- * A drum plays from and to these points in kit_data. */
+ * A drum plays from and to these points on the kit's timeline. */
 static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip,
                            int backwards)
 {
@@ -841,8 +855,9 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
       }
       v->sample_end = v->speech.length;
     } else {
-      v->sample = &kit_data[from];
+      v->sample_from = from;
       v->sample_end = to - from;
+      lpc_start(&v->lpc);
     }
     v->sample_pos = 0;
     v->filter_low = v->filter_band = 0;
