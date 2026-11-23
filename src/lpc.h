@@ -140,7 +140,7 @@ static inline int32_t lpc_clamp(int32_t x)
 /* The synthesizer is most of the PO's work while B talks, so it's built for speed where the rest
  * is built for size. */
 #if defined(__GNUC__) && !defined(__clang__)
-#define LPC_FAST __attribute__((noinline, optimize("O2", "unroll-loops")))
+#define LPC_FAST __attribute__((noinline))
 #else
 #define LPC_FAST
 #endif

@@ -685,15 +685,13 @@ static int32_t talk_render(void)
   return out >> TALK_SHIFT;
 }
 
-/* A drum's next n samples, added to acc. Its state lives in locals meanwhile, since acc could
+/* A spoken clip's next n samples (fx on B), added to acc. Its state lives in locals meanwhile, since acc could
  * otherwise alias it and force a reload every sample. */
 static void render_drum(voice_t *v, int32_t *acc, int n)
 {
   uint32_t left = v->samples_left, pos = v->sample_pos, step = v->sample_step, end = v->sample_end;
   int32_t amp = v->amp, low = v->filter_low, band = v->filter_band, coef = v->filter_coef;
-  int mode = v->filter_mode, spoken = v->spoken;
-  uint32_t from = v->sample_from, synth_step = kit_step[v->sound], lpc_pitch = v->lpc_pitch;
-  lpc_voice_t *lpc = &v->lpc;
+  int mode = v->filter_mode;
   adpcm_t *speech = &v->speech;
   uint32_t fade_span = step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE);
 
@@ -719,12 +717,7 @@ static void render_drum(voice_t *v, int32_t *acc, int n)
     if (((end << 16) - pos) <= fade_span) {
       left = 0;
     }
-    int32_t blend;
-    if (spoken) {
-      blend = adpcm_at(speech, pos);
-    } else {
-      blend = lpc_next(lpc, lpc_frames, LPC_FRAMES, from + at, synth_step, lpc_pitch);
-    }
+    int32_t blend = adpcm_at(speech, pos);
     if (mode != FILTER_OFF) {
       /* Chamberlin state variable filter, at half level for headroom in its resonance. */
       int32_t in = blend >> 1;
@@ -734,7 +727,7 @@ static void render_drum(voice_t *v, int32_t *acc, int n)
       blend = (mode == FILTER_LOW ? low : high) * 2;
     }
     acc[k] += (blend * amp) >> 15;
-    if (!(spoken && speech->warming)) {
+    if (!speech->warming) {
       pos += step;
     }
   }
@@ -743,6 +736,61 @@ static void render_drum(voice_t *v, int32_t *acc, int n)
   v->amp = amp;
   v->filter_low = low;
   v->filter_band = band;
+}
+
+/* For a debugger: CPU cycles spent rendering, by kind, since reset (or since zeroed), and how
+ * many voice-samples of each. 0 LPC drums, 1 spoken clips, 2 tones, 3 animating, 4 mixing;
+ * then within those, 5 the LPC synthesizer itself (synth_steps of it), 6 bringing B's bus up to
+ * the output rate, and 7 spoken clips played backwards (backwards_samples). */
+volatile struct {
+  uint32_t cycles[8], samples[3], synth_steps, backwards_samples;
+} render_profile;
+
+/* B's LPC voices are made together at the synthesizer's 8kHz, into one bus that's then brought up
+ * to the output rate once: per voice, that's a synth step every 6 output samples and no more. */
+#define LPC_BUS_MAX (AUDIO_BLOCK / 5 + 2)
+
+/* A B voice's next steps at 8kHz, added to bus, its envelope and its place on the timeline moving
+ * on as they would over the same time at the output rate. outputs_per_step is Q16. */
+static void render_lpc(voice_t *v, int32_t *bus, int steps, uint32_t outputs_per_step)
+{
+  uint32_t left = v->samples_left, pos = v->sample_pos, end = v->sample_end;
+  uint32_t from = v->sample_from, pitch = v->lpc_pitch;
+  int32_t amp = v->amp;
+  uint32_t step = (uint32_t)(((uint64_t)v->sample_step * outputs_per_step) >> 16);
+  int32_t fade = (int32_t)((VOICE_FADE_PER_SAMPLE * outputs_per_step) >> 16);
+  uint32_t outputs = (outputs_per_step + 0x8000) >> 16, fade_span = step * (VOICE_AMP / fade);
+
+  for (int j = 0; j < steps; j++) {
+    if (left > 0) {
+      left = left > outputs ? left - outputs : 0;
+      amp = amp + fade < VOICE_AMP ? amp + fade : VOICE_AMP;
+    } else if (amp > 0) {
+      amp = amp > fade ? amp - fade : 0;
+    } else {
+      break;
+    }
+    uint32_t at = pos >> 16;
+    if (at + 1 >= end) {
+      left = 0;
+      amp = 0;
+      v->held = 0;
+      break;
+    }
+    /* Fade out just before the end, which a trim can put mid-word. */
+    if (((end << 16) - pos) <= fade_span) {
+      left = 0;
+    }
+    uint32_t t = DWT->CYCCNT;
+    int32_t x = lpc_synth(&v->lpc, lpc_frames, LPC_FRAMES, from + at, pitch) * 8; /* Q12 to 16 bits */
+    render_profile.cycles[5] += DWT->CYCCNT - t;
+    render_profile.synth_steps++;
+    bus[j] += (x * amp) >> 15;
+    pos += step;
+  }
+  v->samples_left = left;
+  v->sample_pos = pos;
+  v->amp = amp;
 }
 
 /* A tone's next n samples, added to acc. */
@@ -778,6 +826,7 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
  * the voices did, a third of the CPU before playing anything. */
 void audio_render_block(int16_t *out, int n)
 {
+  uint32_t t0 = DWT->CYCCNT;
   static int32_t part[STORE_LAYERS][AUDIO_BLOCK];
   int32_t level_peak[STORE_LAYERS] = { peak[0], peak[1] }, gain[STORE_LAYERS] = { mix_gain[0], mix_gain[1] };
 
@@ -788,22 +837,61 @@ void audio_render_block(int16_t *out, int n)
       animate_voice(&voices[i], 0);
     }
   }
+  uint32_t t1 = DWT->CYCCNT;
+  render_profile.cycles[3] += t1 - t0;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
     for (int k = 0; k < n; k++) {
       part[inst][k] = 0;
     }
+  }
+  static int32_t bus_before, bus_after;
+  static uint32_t bus_clock;
+  int32_t bus[LPC_BUS_MAX];
+  uint32_t lpc_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
+  static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
+  if (!outputs_per_step) {
+    outputs_per_step = (uint32_t)(0x100000000ULL / lpc_step);
+  }
+  int steps = (int)((bus_clock + (uint32_t)n * lpc_step) >> 16);
+  for (int j = 0; j < steps; j++) {
+    bus[j] = 0;
   }
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
     if (v->samples_left == 0 && v->amp <= 0) {
       continue;
     }
-    if (v->instrument == INSTRUMENT_DRUMS) {
+    int kind = v->instrument == INSTRUMENT_DRUMS ? (v->spoken ? 1 : 0) : 2;
+    if (kind == 0) {
+      render_lpc(v, bus, steps, outputs_per_step);
+    } else if (kind == 1) {
       render_drum(v, part[INSTRUMENT_DRUMS], n);
     } else {
       render_tone(v, part[INSTRUMENT_TONES], n);
     }
+    uint32_t t2 = DWT->CYCCNT;
+    render_profile.cycles[kind] += t2 - t1;
+    render_profile.samples[kind] += n;
+    if (kind == 1 && v->speech.segment) {
+      render_profile.cycles[7] += t2 - t1;
+      render_profile.backwards_samples += n;
+    }
+    t1 = t2;
   }
+  int32_t *drums = part[INSTRUMENT_DRUMS];
+  for (int k = 0, j = 0; k < n; k++) { /* the bus, up to the output rate */
+    bus_clock += lpc_step;
+    if (bus_clock >= 0x10000UL) {
+      bus_clock -= 0x10000UL;
+      bus_before = bus_after;
+      bus_after = bus[j++];
+    }
+    drums[k] += bus_before + (((bus_after - bus_before) * (int32_t)(bus_clock >> 8)) >> 8);
+  }
+  uint32_t t3 = DWT->CYCCNT;
+  render_profile.cycles[0] += t3 - t1;
+  render_profile.cycles[6] += t3 - t1;
+  t1 = t3;
   int talking = talk.active;
   for (int k = 0; k < n; k++) {
     int32_t mix = 0;
@@ -821,6 +909,7 @@ void audio_render_block(int16_t *out, int n)
   }
   peak[0] = level_peak[0];
   peak[1] = level_peak[1];
+  render_profile.cycles[4] += DWT->CYCCNT - t1;
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
