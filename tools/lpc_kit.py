@@ -8,8 +8,9 @@ The timeline starts with the same 8kHz kit as drum_kit.py builds from the same r
 drum_kit.h's starts, ends, groups and trims all still apply: only its samples are replaced. After it
 come time_voice.py's clips, each from the start of a frame and with a silent frame after, and
 lpc_clip_from[] says where each begins; time_voice.h has their lengths. Every 20ms frame holds ten
-reflection coefficients, a loudness and a pitch (0 for a hiss), found by the autocorrelation
-method on pre-emphasized audio, with a clipped-autocorrelation pitch tracker. Levels are set so the
+reflection coefficients, a loudness, a pitch (0 for a hiss) and a voicing (how much is buzz rather
+than breath), found by the autocorrelation method on pre-emphasized audio, with a clipped-
+autocorrelation pitch tracker and the signal's periodicity at the pitch found. Levels are set so the
 decoder's loudest moment comes near full scale, by running a model of it here.
 """
 import math
@@ -29,8 +30,11 @@ FRAME = 160
 ORDER = 10
 PRE = 0.9375
 GAIN_STEP_DB = 0.375  # 255 steps: 95dB
-PEAK = 0.9            # of full scale, for the loudest decoded moment
+PEAK = 0.85           # of full scale, for the loudest decoded moment (the upsampler lifts it a little)
 PITCH_MIN, PITCH_MAX = 60, 400  # Hz
+VOICING_FLOOR, VOICING_FULL = 0.25, 0.8  # periodicity at which a voiced frame is all breath, all buzz
+# For listening tests only: LPC_NO_MIX=1 for voiced frames all buzz.
+NO_MIX = os.environ.get("LPC_NO_MIX") == "1"
 
 
 def timeline():
@@ -113,6 +117,27 @@ def pitch_track(x, frames):
     return smooth
 
 
+def voicing(x, periods):
+    """How much of each voiced frame is buzz: the periodicity of the plain signal at the pitch found,
+    from all breath at VOICING_FLOOR to all buzz at VOICING_FULL, as the square root of the share of
+    power (so the decoder can scale levels by it), 0-255."""
+    win = int(0.04 * RATE)
+    out = np.zeros(len(periods), dtype=int)
+    for n, p in enumerate(periods):
+        if not p:
+            continue
+        if NO_MIX:
+            out[n] = 255
+            continue
+        c = n * FRAME + FRAME // 2
+        seg = x[max(0, c - win // 2):c + win // 2]
+        a, b = seg[:-p], seg[p:]
+        r = np.dot(a, b) / (math.sqrt(np.dot(a, a) * np.dot(b, b)) or 1)
+        share = min(1.0, max(0.1, (r - VOICING_FLOOR) / (VOICING_FULL - VOICING_FLOOR)))
+        out[n] = round(math.sqrt(share) * 255)
+    return out
+
+
 def analyse(x):
     frames = (len(x) + FRAME - 1) // FRAME
     pre = lfilter([1, -PRE], [1], x)
@@ -131,7 +156,7 @@ def analyse(x):
             continue
         ks[n], err = levinson(r)
         gains[n] = math.sqrt(max(err, 0) / np.sum(window ** 2))
-    return ks, gains, periods
+    return ks, gains, periods, voicing(x, periods)
 
 
 def k_index(k):
@@ -142,7 +167,7 @@ def k_table():
     return [round(math.sin(max(-127, min(127, i - 128)) / 127 * math.pi / 2) * 32767) for i in range(256)]
 
 
-def decode_model(kq, gains, periods, length):
+def decode_model(kq, gains, periods, voiced, length):
     """lpc.h's decoder in floating point, at 8kHz, for the levels: returns the output."""
     kt = np.array(k_table()) / 32768
     frames = len(gains)
@@ -158,15 +183,15 @@ def decode_model(kq, gains, periods, length):
         if periods[n] and periods[m]:
             p = periods[n] * (1 - w) + periods[m] * w
         else:
-            p = periods[m] if w >= 0.5 else periods[n]
+            p = periods[n] or periods[m]
+        v = (voiced[n] * (1 - w) + voiced[m] * w) / 255
+        e = 0.0
         if p:
             phase += 1
-            e = 0.0
             if phase >= p:
                 phase = 0 if phase >= 2 * p else phase - p
-                e = g * math.sqrt(int(p))
-        else:
-            e = g * math.sqrt(3) * rng.uniform(-1, 1)
+                e = g * math.sqrt(int(p)) * v
+        e += g * math.sqrt(3) * (math.sqrt(max(0.0, 1 - v * v)) if p else 1) * rng.uniform(-1, 1)
         f = e
         for j in range(ORDER - 1, -1, -1):
             f -= k[j] * b[j]
@@ -180,10 +205,10 @@ def decode_model(kq, gains, periods, length):
 def main():
     kit = timeline()
     x, clip_from = with_clips(kit)
-    ks, gains, periods = analyse(x)
+    ks, gains, periods, voiced = analyse(x)
     kq = np.clip(k_index(ks), -127, 127)
     # Levels: decode with the true gains, then scale them all so the loudest moment is PEAK.
-    y = decode_model(kq, gains, periods, len(x))
+    y = decode_model(kq, gains, periods, voiced, len(x))
     gains *= PEAK / max(np.max(np.abs(y)), 1e-9)
     top = max(np.max(gains), 1e-9)
     gq = np.where(gains < top * 10 ** (-254 * GAIN_STEP_DB / 20), 0,
@@ -195,7 +220,7 @@ def main():
     frames = len(gq)
     data = []
     for n in range(frames):
-        data.append(list(kq[n]) + [int(gq[n]), int(periods[n])])
+        data.append(list(kq[n]) + [int(gq[n]), int(periods[n]), int(voiced[n])])
     kit_id = zlib.crc32(bytes((v & 0xff) for row in data for v in row))
     lines = ["/* Generated by tools/lpc_kit.py: drum_kit.h's timeline as LPC frames (lpc.h). */",
              "#include \"lpc.h\"",
@@ -214,12 +239,12 @@ def main():
         lines.append("  " + ", ".join(str(v) for v in gain_table[i:i + 16]) + ",")
     lines += ["};", "static const lpc_frame_t lpc_frames[LPC_FRAMES] = {"]
     for row in data:
-        lines.append("  { { %s }, %d, %d }," % (", ".join(str(v) for v in row[:ORDER]), row[ORDER], row[ORDER + 1]))
+        lines.append("  { { %s }, %d, %d, %d }," % (", ".join(str(v) for v in row[:ORDER]), *row[ORDER:]))
     lines.append("};")
     sys.stdout.write("\n".join(lines) + "\n")
-    voiced = np.count_nonzero(periods) / frames
+    voiced_share = np.count_nonzero(periods) / frames
     sys.stderr.write("%d frames (%.1fs, %.1fs of it the kit), %d bytes, %.0f%% voiced\n"
-                     % (frames, len(x) / RATE, len(kit) / RATE, frames * (ORDER + 2), voiced * 100))
+                     % (frames, len(x) / RATE, len(kit) / RATE, frames * (ORDER + 3), voiced_share * 100))
 
 
 if __name__ == "__main__":

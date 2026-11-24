@@ -274,6 +274,12 @@ static void set_mix(int balance)
 static volatile int8_t live_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
 static volatile uint8_t live_on[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
 
+/* A knob being recorded, as it is now, for the sounds it's recording onto: so they follow it at
+ * once, rather than through the recording, which blends toward points still ahead of the cursor
+ * that hold what was there before. */
+static volatile int8_t recording_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+static volatile uint8_t recording_on[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+
 static uint8_t bar_heights[8];
 static volatile int32_t peak[STORE_LAYERS]; /* each instrument's level, decaying */
 #define PEAK_DECAY_SHIFT 11 /* falls by 1/2048 a sample: about 44ms to drop by 1/e */
@@ -368,6 +374,10 @@ static int32_t param_target(const voice_t *v, int param, int point, int fraction
 
   if (live_on[v->instrument][v->sound][param]) {
     return live_value[v->instrument][v->sound][param] * 256;
+  }
+  if (recording_on[v->instrument][v->sound][param]) { /* as the recording will play it */
+    int value = base + recording_value[v->instrument][v->sound][param];
+    return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
   }
   /* Recorded moves belong to a place in the pattern, which a stopped side doesn't have: stopped,
    * a sound plays as set, as auditions do. */
@@ -614,15 +624,14 @@ void audio_render_block(int16_t *out, int n)
       part[inst][k] = 0;
     }
   }
-  static int32_t bus_before, bus_after;
-  static uint32_t bus_clock;
+  static lpc_up_t bus_up;
   int32_t bus[LPC_BUS_MAX];
   uint32_t lpc_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
   static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
   if (!outputs_per_step) {
     outputs_per_step = (uint32_t)(0x100000000ULL / lpc_step);
   }
-  int steps = (int)((bus_clock + (uint32_t)n * lpc_step) >> 16);
+  int steps = (int)((bus_up.clock + (uint32_t)n * lpc_step) >> 16);
   for (int j = 0; j < steps; j++) {
     bus[j] = 0;
   }
@@ -644,13 +653,12 @@ void audio_render_block(int16_t *out, int n)
   }
   int32_t *drums = part[INSTRUMENT_DRUMS];
   for (int k = 0, j = 0; k < n; k++) { /* the bus, up to the output rate */
-    bus_clock += lpc_step;
-    if (bus_clock >= 0x10000UL) {
-      bus_clock -= 0x10000UL;
-      bus_before = bus_after;
-      bus_after = bus[j++];
+    bus_up.clock += lpc_step;
+    if (bus_up.clock >= 0x10000UL) {
+      bus_up.clock -= 0x10000UL;
+      lpc_up_push(&bus_up, bus[j++]);
     }
-    drums[k] += bus_before + (((bus_after - bus_before) * (int32_t)(bus_clock >> 8)) >> 8);
+    drums[k] += lpc_up_at(&bus_up, bus_up.clock);
   }
   uint32_t t3 = DWT->CYCCNT;
   render_profile.cycles[0] += t3 - t1;
@@ -1732,6 +1740,16 @@ static int knob_filtered(int param)
   return a > b ? (b > v ? b : (a > v ? v : a)) : (a > v ? a : (b > v ? v : b));
 }
 
+/* The knob's no longer recording: its sounds go back to what's recorded. */
+static void recording_off(int param)
+{
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    for (int s = 0; s < SOUNDS; s++) {
+      recording_on[inst][s][param] = 0;
+    }
+  }
+}
+
 /* A knob only records once it moves from where it was when recording became possible. */
 static void record_knob_disarm(void)
 {
@@ -1740,6 +1758,7 @@ static void record_knob_disarm(void)
     last_knob[a] = -1;
     knob_active_ms[a] = 0;
     last_point[a] = -1;
+    recording_off(a);
   }
 }
 
@@ -1774,6 +1793,7 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   }
   if (active_ms[param] <= 0) {
     last_point[param] = -1;
+    recording_off(param);
     return;
   }
 
@@ -1796,8 +1816,12 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   int full = 0;
   for (int s = 0; s < SOUNDS; s++) {
     if (sounds & (1U << s)) {
-      for (int i = 0; i < count; i++) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), from + i, value);
+      recording_value[instrument][s][param] = (int8_t)value;
+      recording_on[instrument][s][param] = 1;
+      /* Through the point ahead too, which the sound is already blending toward: the next
+       * reading writes from there on anyway. */
+      for (int i = 0; i <= count; i++) {
+        full |= automation_write(this_pattern, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
       }
       /* Length is read as a note starts, which the cursor has passed by the time the knob is
        * read: set it at this step's start, and on the note sounding now. */
