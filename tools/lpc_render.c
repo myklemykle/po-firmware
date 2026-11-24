@@ -1,16 +1,19 @@
 /* Render futel's LPC kit on the host with the PO's own decoder (src/lpc.h), to listen to it.
  *
  *   cc -O2 -Isrc tools/lpc_render.c -o build/lpc_render
- *   build/lpc_render out.wav [pitch] [speed]
+ *   build/lpc_render out.wav [pitch] [speed] [kit|clips|backwards]
  *
  * Plays the 16 keys in turn at the PO's output rate, a moment apart, as futel does: the timeline
- * moving at speed (1 = as recorded) and the buzz at pitch (1 = as spoken). Reports any clipping. */
+ * moving at speed (1 = as recorded) and the buzz at pitch (1 = as spoken). Or the talking clock's
+ * clips, in time_voice.h's order, forwards or backwards (futel's effects 3 and 4). Reports any
+ * clipping. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "drum_kit.h"
 #include "lpc_kit.h"
+#include "time_voice.h"
 
 #define OUTPUT_RATE 46875
 
@@ -26,16 +29,20 @@ int main(int argc, char **argv)
   double pitch = argc > 2 ? atof(argv[2]) : 1.0, speed = argc > 3 ? atof(argv[3]) : 1.0;
   uint32_t pitch_q16 = (uint32_t)(pitch * 65536), synth_step = kit_step[0];
   uint32_t time_step = (uint32_t)(kit_step[0] * speed);
+  const char *what = argc > 4 ? argv[4] : "kit";
+  int clips = what[0] != 'k', backwards = what[0] == 'b';
 
   size_t cap = (size_t)OUTPUT_RATE * 120, n = 0;
   int16_t *out = calloc(cap, sizeof *out);
   long clipped = 0;
   int32_t peak = 0;
   static lpc_voice_t v;
-  for (int s = 0; s < KIT_SOUNDS; s++) {
+  for (int s = 0; s < (clips ? TV_CLIPS : KIT_SOUNDS); s++) {
+    uint32_t from = clips ? lpc_clip_from[s] : kit_start[s], length = clips ? tv_samples[s] : kit_end[s] - kit_start[s];
     lpc_start(&v);
-    for (uint32_t pos = 0; (pos >> 16) + 1 < kit_end[s] - kit_start[s] && n < cap; pos += time_step) {
-      int32_t x = lpc_next(&v, lpc_frames, LPC_FRAMES, kit_start[s] + (pos >> 16), synth_step, pitch_q16);
+    for (uint32_t pos = 0; (pos >> 16) + 1 < length && n < cap; pos += time_step) {
+      uint32_t at = backwards ? length - 1 - (pos >> 16) : pos >> 16;
+      int32_t x = lpc_next(&v, lpc_frames, LPC_FRAMES, from + at, synth_step, pitch_q16);
       if (x > peak) peak = x;
       if (-x > peak) peak = -x;
       if (x > 32767 || x < -32767) {

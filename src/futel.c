@@ -55,9 +55,8 @@
  *                        both tones up to an octave either way. On B, whose samples are LPC
  *                        speech (lpc.h), the left is speed and the right pitch, each up to an
  *                        octave either way: speed changes the words' pace without the voice,
- *                        pitch the voice without the pace. Effects' spoken clips keep the old
- *                        pair: the left a filter (low-pass left of center, high-pass right),
- *                        the right speed
+ *                        pitch the voice without the pace. Effects' spoken clips are LPC
+ *                        too, and the knobs do the same to them
  *   knobs, holding write while playing
  *                        same, for every sound that's sounding
  *   numbers + knobs, on B
@@ -98,7 +97,6 @@
 #include "automation.h"
 #include "drum_kit.h" /* the timeline: where each sound starts and ends */
 #include "lpc_kit.h"   /* and what plays along it */
-#include "filter_table.h"
 #include "fwinfo.h"
 #include "font_table.h"
 #include "patstore.h"
@@ -110,6 +108,7 @@
 #endif
 #include "sine_table.h"
 #include "time_voice.h"
+_Static_assert(LPC_CLIPS == TV_CLIPS, "lpc_kit.h is from another time_voice.h: run tools/lpc_kit.py");
 
 #define STEPS STORE_STEPS
 #define PATTERNS STORE_PATTERNS
@@ -147,8 +146,6 @@
 #define PARAM_LENGTH 0 /* on A */
 #define PARAM_FILTER 0 /* on B */
 #define PARAM_PITCH 1
-#define FILTER_DAMP 22938 /* 0.7 in Q15: a Q of about 1.4, some resonance without ringing */
-enum { FILTER_OFF, FILTER_LOW, FILTER_HIGH };
 #define KIND(param, inst) ((param) + AUTO_PARAMS * (inst)) /* its automation lane kind */
 #define LENGTH_OCTAVES 4 /* length doubles every 127/4 of the knob, from 1/32 step to 8 steps */
 #define HELD_FOREVER 0xFFFFFFFFUL
@@ -232,168 +229,6 @@ volatile struct {
   uint32_t starts, pulse_steps, timer_steps, early_pulses, short_pulses;
 } sync_stats;
 
-/* Playing an ADPCM clip from time_voice.h at any speed: decoding runs forward as the position
- * passes samples, keeping the two either side of it to blend between.
- *
- * Backwards, the clip is read in segments of SEGMENT samples (plus the next one, to blend with),
- * from the end. While one segment plays from its buffer, the one before it is decoded into the
- * other from the restart point before it, keeping pace so as to be done halfway through: all at
- * once would take long enough to make audio_render late. A clip starts warming up: silent,
- * holding its place, until its first two segments are decoded, a sample a call (up to 5ms). */
-#define SEGMENT (TV_MARK_EVERY / 2)
-#define FILL_WORK (2 * SEGMENT + 1) /* the most decoding a segment takes, from its restart point */
-typedef int16_t adpcm_segment_t[2][SEGMENT + 1];
-typedef struct {
-  const uint8_t *data;
-  uint32_t length, decoded; /* in source samples */
-  int32_t predictor, index, before, after;
-  /* Backwards only: */
-  int16_t (*segment)[SEGMENT + 1];
-  int playing;             /* which buffer has segment number shown */
-  int warming;             /* still decoding the first two segments: play silence, don't move */
-  int shown, filling;      /* segment numbers, filling -1 when there's none to decode */
-  uint32_t filled;         /* samples of filling decoded so far */
-  uint32_t fill_from;      /* where decoding filling started */
-  uint16_t marks;          /* the clip's first restart point */
-} adpcm_t;
-
-static int32_t adpcm_decode(adpcm_t *a)
-{
-  uint8_t byte = a->data[a->decoded >> 1];
-  int code = a->decoded & 1 ? byte >> 4 : byte & 15;
-  int32_t step = tv_step[a->index], delta = step >> 3;
-
-  a->decoded++;
-  if (code & 4) {
-    delta += step;
-  }
-  if (code & 2) {
-    delta += step >> 1;
-  }
-  if (code & 1) {
-    delta += step >> 2;
-  }
-  a->predictor += code & 8 ? -delta : delta;
-  a->predictor = a->predictor > 32767 ? 32767 : (a->predictor < -32768 ? -32768 : a->predictor);
-  a->index += tv_index[code & 7];
-  a->index = a->index > 88 ? 88 : (a->index < 0 ? 0 : a->index);
-  return a->predictor;
-}
-
-static void adpcm_start(adpcm_t *a, int clip)
-{
-  a->data = tv_data + tv_clip[clip].offset;
-  a->length = tv_clip[clip].samples;
-  a->decoded = 0;
-  a->predictor = a->index = 0;
-  a->segment = 0;
-  a->warming = 0;
-  a->before = adpcm_decode(a);
-  a->after = adpcm_decode(a);
-}
-
-/* Start decoding segment n into the buffer not playing. */
-static void adpcm_fill_start(adpcm_t *a, int n)
-{
-  int mark = n * SEGMENT / TV_MARK_EVERY;
-  a->filling = n;
-  a->filled = 0;
-  a->decoded = a->fill_from = (uint32_t)mark * TV_MARK_EVERY;
-  a->predictor = tv_mark_predictor[a->marks + mark];
-  a->index = tv_mark_index[a->marks + mark];
-}
-
-/* Decode up to count more samples of the filling segment. Returns 1 when it's done. */
-static int adpcm_fill(adpcm_t *a, int count)
-{
-  uint32_t from = (uint32_t)a->filling * SEGMENT;
-  while (a->filled < SEGMENT + 1 && a->decoded < a->length) {
-    if (count-- <= 0) {
-      return 0;
-    }
-    uint32_t i = a->decoded;
-    int32_t v = adpcm_decode(a);
-    if (i >= from) { /* the samples before it only bring the decoder up to it */
-      a->segment[!a->playing][a->filled++] = (int16_t)v;
-    }
-  }
-  return 1;
-}
-
-/* Make segment n the one playing, and start on the one before it. */
-static void adpcm_show(adpcm_t *a, int n)
-{
-  if (a->filling != n) {
-    adpcm_fill_start(a, n);
-  }
-  adpcm_fill(a, FILL_WORK); /* normally done already */
-  a->playing = !a->playing;
-  a->shown = n;
-  if (n > 0) {
-    adpcm_fill_start(a, n - 1);
-  } else {
-    a->filling = -1;
-  }
-}
-
-/* Play a clip with restart points backwards, from segment buffers. */
-static void adpcm_start_backwards(adpcm_t *a, int clip, adpcm_segment_t segment)
-{
-  a->data = tv_data + tv_clip[clip].offset;
-  a->length = tv_clip[clip].samples;
-  a->marks = tv_clip[clip].marks;
-  a->segment = segment;
-  a->shown = -1;
-  a->warming = 1;
-  adpcm_fill_start(a, (int)(a->length - 2) / SEGMENT); /* the segment with the last sample's blend */
-}
-
-/* The sample at pos, Q16 source samples from the start, which only moves forward; backwards,
- * from the end. */
-static int32_t adpcm_at(adpcm_t *a, uint32_t pos)
-{
-  uint32_t at = pos >> 16;
-  if (a->segment) {
-    /* source sample i blends toward i - 1; segment n holds n * SEGMENT up to a sample past it */
-    if (a->warming) {
-      if (adpcm_fill(a, 1)) {
-        if (a->shown < 0) { /* the first is done: show it and start on the one before */
-          int n = a->filling;
-          a->playing = !a->playing;
-          a->shown = n;
-          a->filling = -1;
-          if (n > 0) {
-            adpcm_fill_start(a, n - 1);
-          }
-          a->warming = n > 0;
-        } else {
-          a->warming = 0; /* the one before is done too */
-        }
-      }
-      return 0;
-    }
-    uint32_t i = at < a->length ? a->length - 1 - at : 0;
-    int n = i ? (int)((i - 1) / SEGMENT) : 0;
-    if (n != a->shown) {
-      adpcm_show(a, n);
-    } else if (a->filling >= 0) {
-      /* the part of this segment played so far, twice over, of the work, and a little ahead */
-      uint32_t played = (uint32_t)(n + 1) * SEGMENT - i;
-      int target = (int)(FILL_WORK * 2 * played / SEGMENT) + 2;
-      adpcm_fill(a, target - (int)(a->decoded - a->fill_from));
-    }
-    const int16_t *seg = a->segment[a->playing];
-    uint32_t k = i - (uint32_t)n * SEGMENT;
-    int32_t here = seg[k], next = k ? seg[k - 1] : here;
-    return here + (((next - here) * (int32_t)((pos >> 8) & 0xff)) >> 8);
-  }
-  while (a->decoded < at + 2 && a->decoded < a->length) {
-    a->before = a->after;
-    a->after = adpcm_decode(a);
-  }
-  return a->before + (((a->after - a->before) * (int32_t)((pos >> 8) & 0xff)) >> 8);
-}
-
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
   uint32_t low_base, high_base;
@@ -405,15 +240,13 @@ typedef struct {
   uint32_t started_at; /* sample_clock */
   int instrument;
   int plain; /* an audition: no recorded pitch */
-  uint32_t sample_from; /* B: where its drum starts on the kit's timeline; position in Q16 from there */
+  /* B: where its sound starts on the LPC timeline (its drum, or a clip from time_voice.h), how far
+   * it runs, and where it's got to, in Q16 from there */
+  uint32_t sample_from;
   uint32_t sample_pos, sample_end, sample_step;
-  lpc_voice_t lpc;      /* B: the drum's synthesizer */
+  int backwards;        /* B: running from the end to the start */
+  lpc_voice_t lpc;      /* B: the synthesizer */
   uint32_t lpc_pitch;   /* its buzz, Q16 times as spoken */
-  int spoken;      /* B, playing a number from time_voice.h instead of its drum */
-  adpcm_t speech;
-  adpcm_segment_t backwards; /* speech's segments, when it plays backwards */
-  int filter_mode;
-  int32_t filter_coef, filter_low, filter_band;
 } voice_t;
 static voice_t voices[VOICES];
 
@@ -472,7 +305,7 @@ static struct {
   uint32_t beep_left;          /* output samples of beep still to play */
   uint32_t beep_phase[6], beep_step[6];
   int playing;                 /* a word is under way */
-  adpcm_t word_clip;
+  lpc_voice_t word_clip;
   uint32_t pos;                /* where we are in the word, in Q16 source samples */
   uint32_t at;                 /* the time announced, in seconds since midnight */
 } talk;
@@ -566,25 +399,10 @@ static void animate_voice(voice_t *v, int snap)
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
     int value = smoothed(*filter);
-    if (!v->spoken) {
-      /* LPC: the right knob is the buzz's pitch, the left the words' speed, each up to an
-       * octave either way, and neither moves the other. */
-      v->lpc_pitch = ratio;
-      v->sample_step = (kit_step[v->sound] * pitch_ratio[value + 127]) >> 16;
-      v->filter_mode = FILTER_OFF;
-      return;
-    }
-    v->sample_step = (TALK_STEP * ratio) >> 16;
-    if (value == 0) {
-      v->filter_mode = FILTER_OFF;
-      v->filter_low = v->filter_band = 0;
-    } else if (value < 0) {
-      v->filter_mode = FILTER_LOW;
-      v->filter_coef = lowpass_coef[-value];
-    } else {
-      v->filter_mode = FILTER_HIGH;
-      v->filter_coef = highpass_coef[value];
-    }
+    /* LPC: the right knob is the buzz's pitch, the left the words' speed, each up to an octave
+     * either way, and neither moves the other. */
+    v->lpc_pitch = ratio;
+    v->sample_step = (kit_step[0] * pitch_ratio[value + 127]) >> 16;
   } else {
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
     v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
@@ -639,7 +457,7 @@ static int length_percent(int value, int inst, int s)
 /* A word's length in output samples: as long as talk_render takes over it. */
 static uint32_t talk_samples(int word, uint32_t step)
 {
-  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + step - 1) / step;
+  return ((((uint32_t)tv_samples[word] - 1) << 16) + step - 1) / step;
 }
 
 /* The talking clock's next output sample, from audio_render. */
@@ -670,14 +488,17 @@ static int32_t talk_render(void)
     }
     return sum / 24 * env / TALK_BEEP_FADE; /* six sines, at most a drum voice's level */
   }
+  int word = talk.word[talk.next];
   if (!talk.playing) {
-    adpcm_start(&talk.word_clip, talk.word[talk.next]);
+    lpc_start(&talk.word_clip);
     talk.pos = 0;
     talk.playing = 1;
   }
-  int32_t out = adpcm_at(&talk.word_clip, talk.pos);
+  /* Slowed to fill the time, the words stretch but the voice stays put. */
+  int32_t out = lpc_next(&talk.word_clip, lpc_frames, LPC_FRAMES, lpc_clip_from[word] + (talk.pos >> 16), TALK_STEP,
+                         0x10000UL);
   talk.pos += talk.step;
-  if ((talk.pos >> 16) + 1 >= talk.word_clip.length) {
+  if ((talk.pos >> 16) + 1 >= tv_samples[word]) {
     talk.playing = 0;
     talk.wait = talk.gap[talk.next];
     talk.next++;
@@ -685,65 +506,12 @@ static int32_t talk_render(void)
   return out >> TALK_SHIFT;
 }
 
-/* A spoken clip's next n samples (fx on B), added to acc. Its state lives in locals meanwhile, since acc could
- * otherwise alias it and force a reload every sample. */
-static void render_drum(voice_t *v, int32_t *acc, int n)
-{
-  uint32_t left = v->samples_left, pos = v->sample_pos, step = v->sample_step, end = v->sample_end;
-  int32_t amp = v->amp, low = v->filter_low, band = v->filter_band, coef = v->filter_coef;
-  int mode = v->filter_mode;
-  adpcm_t *speech = &v->speech;
-  uint32_t fade_span = step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE);
-
-  for (int k = 0; k < n; k++) {
-    if (left > 0) {
-      left--;
-      if (amp < VOICE_AMP) {
-        amp += VOICE_FADE_PER_SAMPLE;
-      }
-    } else if (amp > 0) {
-      amp -= VOICE_FADE_PER_SAMPLE;
-    } else {
-      break;
-    }
-    uint32_t at = pos >> 16;
-    if (at + 1 >= end) {
-      left = 0;
-      amp = 0;
-      v->held = 0;
-      break;
-    }
-    /* Fade out just before the end, which a trim can put mid-waveform. */
-    if (((end << 16) - pos) <= fade_span) {
-      left = 0;
-    }
-    int32_t blend = adpcm_at(speech, pos);
-    if (mode != FILTER_OFF) {
-      /* Chamberlin state variable filter, at half level for headroom in its resonance. */
-      int32_t in = blend >> 1;
-      low += (coef * band) >> 15;
-      int32_t high = in - low - ((FILTER_DAMP * band) >> 15);
-      band += (coef * high) >> 15;
-      blend = (mode == FILTER_LOW ? low : high) * 2;
-    }
-    acc[k] += (blend * amp) >> 15;
-    if (!speech->warming) {
-      pos += step;
-    }
-  }
-  v->samples_left = left;
-  v->sample_pos = pos;
-  v->amp = amp;
-  v->filter_low = low;
-  v->filter_band = band;
-}
-
 /* For a debugger: CPU cycles spent rendering, by kind, since reset (or since zeroed), and how
- * many voice-samples of each. 0 LPC drums, 1 spoken clips, 2 tones, 3 animating, 4 mixing;
- * then within those, 5 the LPC synthesizer itself (synth_steps of it), 6 bringing B's bus up to
- * the output rate, and 7 spoken clips played backwards (backwards_samples). */
+ * many voice-samples of each: 0 B's voices, 1 A's, 2 animating, 3 mixing (and the talking clock);
+ * then within B's, 4 the LPC synthesizer itself (synth_steps of it) and 5 bringing B's bus up to
+ * the output rate. */
 volatile struct {
-  uint32_t cycles[8], samples[3], synth_steps, backwards_samples;
+  uint32_t cycles[6], samples[2], synth_steps;
 } render_profile;
 
 /* B's LPC voices are made together at the synthesizer's 8kHz, into one bus that's then brought up
@@ -756,6 +524,7 @@ static void render_lpc(voice_t *v, int32_t *bus, int steps, uint32_t outputs_per
 {
   uint32_t left = v->samples_left, pos = v->sample_pos, end = v->sample_end;
   uint32_t from = v->sample_from, pitch = v->lpc_pitch;
+  int backwards = v->backwards;
   int32_t amp = v->amp;
   uint32_t step = (uint32_t)(((uint64_t)v->sample_step * outputs_per_step) >> 16);
   int32_t fade = (int32_t)((VOICE_FADE_PER_SAMPLE * outputs_per_step) >> 16);
@@ -782,8 +551,9 @@ static void render_lpc(voice_t *v, int32_t *bus, int steps, uint32_t outputs_per
       left = 0;
     }
     uint32_t t = DWT->CYCCNT;
-    int32_t x = lpc_synth(&v->lpc, lpc_frames, LPC_FRAMES, from + at, pitch) * 8; /* Q12 to 16 bits */
-    render_profile.cycles[5] += DWT->CYCCNT - t;
+    int32_t x = lpc_synth(&v->lpc, lpc_frames, LPC_FRAMES, from + (backwards ? end - 1 - at : at), pitch)
+                * 8; /* Q12 to 16 bits */
+    render_profile.cycles[4] += DWT->CYCCNT - t;
     render_profile.synth_steps++;
     bus[j] += (x * amp) >> 15;
     pos += step;
@@ -832,13 +602,13 @@ void audio_render_block(int16_t *out, int n)
 
   samples_into_step += n;
   sample_clock += n;
-  for (int i = 0; i < VOICES; i++) { /* the animated pitches and filters, a block at a time */
+  for (int i = 0; i < VOICES; i++) { /* the animated parameters, a block at a time */
     if (voices[i].samples_left > 0 || voices[i].amp > 0) {
       animate_voice(&voices[i], 0);
     }
   }
   uint32_t t1 = DWT->CYCCNT;
-  render_profile.cycles[3] += t1 - t0;
+  render_profile.cycles[2] += t1 - t0;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
     for (int k = 0; k < n; k++) {
       part[inst][k] = 0;
@@ -861,21 +631,15 @@ void audio_render_block(int16_t *out, int n)
     if (v->samples_left == 0 && v->amp <= 0) {
       continue;
     }
-    int kind = v->instrument == INSTRUMENT_DRUMS ? (v->spoken ? 1 : 0) : 2;
+    int kind = v->instrument == INSTRUMENT_DRUMS ? 0 : 1;
     if (kind == 0) {
       render_lpc(v, bus, steps, outputs_per_step);
-    } else if (kind == 1) {
-      render_drum(v, part[INSTRUMENT_DRUMS], n);
     } else {
       render_tone(v, part[INSTRUMENT_TONES], n);
     }
     uint32_t t2 = DWT->CYCCNT;
     render_profile.cycles[kind] += t2 - t1;
     render_profile.samples[kind] += n;
-    if (kind == 1 && v->speech.segment) {
-      render_profile.cycles[7] += t2 - t1;
-      render_profile.backwards_samples += n;
-    }
     t1 = t2;
   }
   int32_t *drums = part[INSTRUMENT_DRUMS];
@@ -890,7 +654,7 @@ void audio_render_block(int16_t *out, int n)
   }
   uint32_t t3 = DWT->CYCCNT;
   render_profile.cycles[0] += t3 - t1;
-  render_profile.cycles[6] += t3 - t1;
+  render_profile.cycles[5] += t3 - t1;
   t1 = t3;
   int talking = talk.active;
   for (int k = 0; k < n; k++) {
@@ -909,7 +673,7 @@ void audio_render_block(int16_t *out, int n)
   }
   peak[0] = level_peak[0];
   peak[1] = level_peak[1];
-  render_profile.cycles[4] += DWT->CYCCNT - t1;
+  render_profile.cycles[3] += DWT->CYCCNT - t1;
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
@@ -945,21 +709,12 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   v->instrument = inst;
   v->plain = plain;
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->spoken = clip >= 0;
-    if (v->spoken) {
-      if (backwards) {
-        adpcm_start_backwards(&v->speech, clip, v->backwards);
-      } else {
-        adpcm_start(&v->speech, clip);
-      }
-      v->sample_end = v->speech.length;
-    } else {
-      v->sample_from = from;
-      v->sample_end = to - from;
-      lpc_start(&v->lpc);
-    }
+    /* Its drum, or a clip (an effect) in its place: all one LPC timeline */
+    v->sample_from = clip >= 0 ? lpc_clip_from[clip] : from;
+    v->sample_end = clip >= 0 ? tv_samples[clip] : to - from;
+    v->backwards = clip >= 0 && backwards;
     v->sample_pos = 0;
-    v->filter_low = v->filter_band = 0;
+    lpc_start(&v->lpc);
   } else {
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];

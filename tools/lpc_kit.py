@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Generate src/lpc_kit.h: futel's B kit as LPC frames (see src/lpc.h for the format and decoder).
+"""Generate src/lpc_kit.h: futel's B kit and the talking clock's clips as LPC frames (see src/lpc.h
+for the format and decoder).
 
-    python3 tools/lpc_kit.py > src/lpc_kit.h      (needs numpy and scipy)
+    python3 tools/lpc_kit.py > src/lpc_kit.h      (needs numpy, scipy, and ffmpeg for the clips)
 
-The same 8kHz timeline as drum_kit.py builds from the same recordings, so drum_kit.h's starts, ends,
-groups and trims all still apply: only its samples are replaced. Every 20ms frame holds ten
+The timeline starts with the same 8kHz kit as drum_kit.py builds from the same recordings, so
+drum_kit.h's starts, ends, groups and trims all still apply: only its samples are replaced. After it
+come time_voice.py's clips, each from the start of a frame and with a silent frame after, and
+lpc_clip_from[] says where each begins; time_voice.h has their lengths. Every 20ms frame holds ten
 reflection coefficients, a loudness and a pitch (0 for a hiss), found by the autocorrelation
 method on pre-emphasized audio, with a clipped-autocorrelation pitch tracker. Levels are set so the
 decoder's loudest moment comes near full scale, by running a model of it here.
@@ -19,6 +22,7 @@ from scipy.signal import butter, lfilter
 
 sys.path.insert(0, os.path.dirname(__file__))
 import drum_kit  # noqa: E402
+import time_voice  # noqa: E402
 
 RATE = 8000
 FRAME = 160
@@ -45,6 +49,23 @@ def timeline():
     covered = sum(len(r[3]) + 1 for r in drum_kit.RECORDINGS)
     assert covered == len(drum_kit.SOUNDS), "LPC needs every key to be a recording"
     return np.concatenate(out)
+
+
+def with_clips(kit):
+    """The kit, then each clip on a frame boundary with a silent frame after: the timeline, and where
+    each clip starts on it."""
+    clips, *_ = time_voice.build()
+    assert time_voice.RATE == RATE
+    parts, at, starts = [kit], len(kit), []
+    for _, x in clips:
+        pad = -at % FRAME + FRAME
+        parts.append(np.zeros(pad))
+        at += pad
+        starts.append(at)
+        parts.append(np.array(x))
+        at += len(x)
+    parts.append(np.zeros(-at % FRAME + FRAME))
+    return np.concatenate(parts), starts
 
 
 def levinson(r):
@@ -157,7 +178,8 @@ def decode_model(kq, gains, periods, length):
 
 
 def main():
-    x = timeline()
+    kit = timeline()
+    x, clip_from = with_clips(kit)
     ks, gains, periods = analyse(x)
     kq = np.clip(k_index(ks), -127, 127)
     # Levels: decode with the true gains, then scale them all so the loudest moment is PEAK.
@@ -179,6 +201,10 @@ def main():
              "#include \"lpc.h\"",
              "#define LPC_FRAMES %d" % frames,
              "#define LPC_KIT_ID 0x%04xU" % ((kit_id ^ (kit_id >> 16)) & 0xffff or 1),
+             "#define LPC_CLIPS %d /* time_voice.h's, after the kit */" % len(clip_from),
+             "static const uint32_t lpc_clip_from[LPC_CLIPS] = {",
+             "  " + ", ".join(str(v) for v in clip_from) + ",",
+             "};",
              "const int16_t lpc_k_table[256] = {"]
     kt = k_table()
     for i in range(0, 256, 16):
@@ -192,8 +218,8 @@ def main():
     lines.append("};")
     sys.stdout.write("\n".join(lines) + "\n")
     voiced = np.count_nonzero(periods) / frames
-    sys.stderr.write("%d frames (%.1fs), %d bytes, %.0f%% voiced\n"
-                     % (frames, len(x) / RATE, frames * (ORDER + 2), voiced * 100))
+    sys.stderr.write("%d frames (%.1fs, %.1fs of it the kit), %d bytes, %.0f%% voiced\n"
+                     % (frames, len(x) / RATE, len(kit) / RATE, frames * (ORDER + 2), voiced * 100))
 
 
 if __name__ == "__main__":
