@@ -586,7 +586,8 @@ volatile struct {
 } worst_block;
 
 #define B_COMP_TARGET 16384 /* half full scale: B's peaks are brought toward it */
-#define B_COMP_BOOST (4096 * 4) /* Q12: at most 12dB up, so silence and hiss stay down */
+#define B_COMP_BOOST (4096 * 2) /* Q12: at most 6dB up: more lifts an S after a gap nearly to
+                                    the vowels, buzzing */
 #define B_COMP_RELEASE 10    /* and falls 1/1024 a sample: about 130ms */
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's

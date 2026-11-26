@@ -96,8 +96,10 @@ typedef struct {
 typedef struct {
   int32_t a[CELP_ORDER]; /* the filter, effects and all, direct form (a1-a10; a0 is 1), Q16 */
   int32_t scale;         /* the source to the filter's input (Q16), times 2^16 */
+  int32_t src_gain;      /* another source's, to the excitation's level and as voiced as the piece, Q16 */
   uint8_t source;
   uint8_t lag;
+  uint8_t own;           /* how much of its own excitation plays with another source, of 256 */
 } celp_piece_t;
 
 typedef struct {
@@ -113,6 +115,7 @@ typedef struct {
   int32_t tilt, tilt_prev;                /* Q15 */
   int32_t agc, agc_target;                /* Q12 */
   uint32_t e_in, e_out;                   /* this piece's levels in and out */
+  uint32_t src_target; /* what e_in would come to with the speech's own excitation */
   /* Forward, the playing piece's excitation, which frees hist to be made ahead toward the next.
    * Backwards, the piece playing, reversed, with the next made into it behind the reading. */
   int16_t rev[CELP_SUB];
@@ -121,6 +124,7 @@ typedef struct {
   int32_t rev_piece; /* the piece being made, or -1 */
   int rev_made;      /* samples of it made, warm-up included */
   int8_t rev_planned; /* its filter's worked out (into now) */
+  int16_t src_fix;    /* a talkbox source's level, put right from the pieces played, Q12 */
   /* Work spread over a piece's samples rather than all at its start: the excitation made a piece a
    * step toward ahead (or -1), from silence at ahead_cold first if that's not -1. */
   int32_t ahead, ahead_cold;
@@ -255,6 +259,7 @@ static inline void celp_start(celp_voice_t *v)
   v->ahead = v->ahead_cold = -1;
   v->want = v->next = -1;
   v->agc = v->agc_target = 4096;
+  v->src_fix = 4096;
   v->at = CELP_SUB; /* a piece is due: the caller's first celp_advance says which */
 }
 
@@ -415,6 +420,12 @@ static uint32_t celp_flatness(const int16_t *k)
 #define CELP_SAW_RMS 18919  /* of a full-scale sawtooth: 32768 / sqrt(3) */
 #define CELP_PINK_RMS 54109 /* of the pink noise below, measured */
 #define CELP_EXT_FLOOR 64   /* an outside source quieter than this is silence */
+/* A talkbox's source (the sawtooths, side A) through an unvoiced piece's filter, an S's, whistles:
+ * there the speech's own excitation, noise, plays instead. Voiced speech's spectrum falls away,
+ * which puts its first reflection coefficient (as a celp_k_table index) near -100; an S's is
+ * nearer 0. All the source at CELP_VOICED and below, none at CELP_UNVOICED and above. */
+#define CELP_VOICED (-80)
+#define CELP_UNVOICED (-40)
 
 /* A piece's filter: the frame's coefficients between its neighbours', and the effects, into k
  * with its flatness, and the real one's. 0 if it's being held: the last filter planned stays. */
@@ -491,21 +502,37 @@ static void celp_plan_levels(celp_voice_t *v, const celp_frame_t *frames, int32_
     energy += (uint32_t)(e * e);
   }
   int32_t rms = (int32_t)celp_isqrt(energy / CELP_SUB) << 2; /* Q15 */
-  int64_t scale = (int64_t)gain << 5; /* Q15 times Q12 gain to Q16, over 2^16 */
+  p->scale = gain << 5; /* Q15 times Q12 gain to Q16, over 2^16 */
   p->source = fx->source;
+  int32_t k1 = frames[idx >> 2].k[0];
+  int32_t voiced = k1 <= CELP_VOICED ? 256 : (k1 >= CELP_UNVOICED ? 0 : (CELP_UNVOICED - k1) * 256 / (CELP_UNVOICED - CELP_VOICED));
+  int64_t src = 0;
   switch (fx->source) {
-  case CELP_SOURCE_PINK:
-    scale = scale * rms / CELP_PINK_RMS;
+  case CELP_SOURCE_PINK: /* the whisper's all noise anyway */
+    src = celp_ratio_q24((uint32_t)rms, CELP_PINK_RMS) >> 8; /* (in 32 bits: no 64-bit divides) */
+    voiced = 256;
     break;
   case CELP_SOURCE_SAW:
-    scale = scale * rms / CELP_SAW_RMS;
+    src = celp_ratio_q24((uint32_t)rms, CELP_SAW_RMS) >> 8;
     break;
   case CELP_SOURCE_EXT:
     /* at the excitation's level (futel's compressor catches a tone ringing in a resonance) */
-    scale = celp_ext_rms >= CELP_EXT_FLOOR ? scale * rms / (int32_t)celp_ext_rms : 0;
+    src = celp_ext_rms >= CELP_EXT_FLOOR ? celp_ratio_q24((uint32_t)rms, celp_ext_rms) >> 8 : 0;
     break;
   }
-  p->scale = (int32_t)scale;
+  /* The plain speech's e_in for this piece, about: the excitation's energy through the filter,
+   * whose power gain is 1/flatness: energy (gain/4096)^2 2^22 / flat, at e_in's scale, and
+   * 1.4dB more, which over the kit it falls short by on average. */
+  v->src_target = 0;
+  if (fx->source == CELP_SOURCE_SAW || fx->source == CELP_SOURCE_EXT) {
+    uint64_t target = ((uint64_t)celp_ratio_q24(energy, flat ? flat : 1) * (uint32_t)(gain * gain)) >> 26;
+    target += (target * 3) >> 3;
+    v->src_target = (uint32_t)(target > 0xffffffffULL ? 0xffffffffULL : target);
+    src = (src * v->src_fix) >> 12;
+  }
+  src = (src * voiced) >> 8;
+  p->src_gain = (int32_t)(src > 0x7fffffff ? 0x7fffffff : src);
+  p->own = (uint8_t)(255 - (voiced > 255 ? 255 : voiced));
   p->lag = frames[idx >> 2].sub[idx & 3].lag;
 }
 
@@ -655,6 +682,23 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
     uint32_t g = celp_isqrt(celp_ratio_q24(v->e_in, v->e_out));
     v->agc_target = (int32_t)(g < 512 ? 512 : (g > 32767 ? 32767 : g));
   }
+  /* A talkbox's level: a tone that lands on a formant comes out far louder than the speech
+   * would, one between them far quieter. So each piece's source is put where the last piece would
+   * have been at the speech's loudness, by up to 12dB a piece. (Forward only: backwards, a piece
+   * plays a piece after it's planned.) */
+  if (!v->backwards && (v->now.source == CELP_SOURCE_SAW || v->now.source == CELP_SOURCE_EXT)) {
+    if (v->src_target > 0 && v->e_in > 0) {
+      int32_t c = (int32_t)celp_isqrt(celp_ratio_q24(v->src_target, v->e_in));
+      c = c < 1024 ? 1024 : (c > 16384 ? 16384 : c);
+      int32_t f = (v->src_fix * c) >> 12;
+      v->src_fix = (int16_t)(f < 256 ? 256 : (f > 16384 ? 16384 : f)); /* 1/16 to 4 */
+    }
+  } else {
+    v->src_fix = 4096;
+  }
+#ifdef CELP_LEVEL_DEBUG
+  CELP_LEVEL_DEBUG(v);
+#endif
   v->e_in = v->e_out = 0;
   v->at = 0;
   v->gen++;
@@ -718,9 +762,11 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
   }
 }
 
-/* A sample of a piece's source, before its scale. */
+/* A sample of a piece's source, before its scale: another source's mixed with the excitation by
+ * how voiced the piece is (celp_plan_levels). */
 static inline int32_t celp_source(celp_voice_t *v, const celp_piece_t *p, int32_t e, int32_t ext)
 {
+  int32_t s;
   switch (p->source) {
   case CELP_SOURCE_PINK: { /* Paul Kellett's economy pink filter on white noise */
     v->noise ^= v->noise << 13;
@@ -730,15 +776,19 @@ static inline int32_t celp_source(celp_voice_t *v, const celp_piece_t *p, int32_
     v->pink[0] = ((v->pink[0] * 32691) >> 15) + ((w * 3246) >> 15);
     v->pink[1] = ((v->pink[1] * 31556) >> 15) + ((w * 9716) >> 15);
     v->pink[2] = ((v->pink[2] * 18678) >> 15) + ((w * 34494) >> 15);
-    return v->pink[0] + v->pink[1] + v->pink[2] + ((w * 6056) >> 15);
+    s = v->pink[0] + v->pink[1] + v->pink[2] + ((w * 6056) >> 15);
+    break;
   }
   case CELP_SOURCE_SAW:
-    return (int32_t)(v->saw >> 16) - 32768;
+    s = (int32_t)(v->saw >> 16) - 32768;
+    break;
   case CELP_SOURCE_EXT:
-    return ext;
+    s = ext;
+    break;
   default:
     return e;
   }
+  return (int32_t)(((int64_t)s * p->src_gain) >> 16) + ((e * p->own) >> 8);
 }
 
 /* The filter, one sample: direct form, as the encoder assumed (where the coefficients change
@@ -847,6 +897,19 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
   int32_t xi = x >> 3, to = t >> 3;
   v->e_in += (uint32_t)(xi * xi);
   v->e_out += (uint32_t)(to * to);
+  if (v->at == CELP_SUB / 4 && !v->backwards && v->src_target > 0 && v->e_in > 0 &&
+      (v->now.source == CELP_SOURCE_SAW || v->now.source == CELP_SOURCE_EXT)) {
+    /* A quarter in, a talkbox's level is put right for the rest of the piece too, so a note's
+     * first piece, or a filter that's changed, isn't a burst (or a gap) for a whole piece. */
+    int32_t c = (int32_t)celp_isqrt(celp_ratio_q24(v->src_target / 4, v->e_in));
+    c = c < 1024 ? 1024 : (c > 16384 ? 16384 : c);
+    int64_t g = ((int64_t)v->now.src_gain * c) >> 12;
+    v->now.src_gain = (int32_t)(g > 0x7fffffff ? 0x7fffffff : g);
+    int32_t f = (v->src_fix * c) >> 12;
+    v->src_fix = (int16_t)(f < 256 ? 256 : (f > 16384 ? 16384 : f));
+    v->src_target -= v->src_target / 4; /* the rest of the piece's, measured afresh */
+    v->e_in = v->e_out = 0;
+  }
   v->agc += (v->agc_target - v->agc) >> 3;
   return celp_clamp((t * v->agc) >> 12);
 }

@@ -9,6 +9,7 @@
  *   speed V          the talking clock's clips with the left knob at V (-127 to 127)
  *   formant V        the same with the right knob at V
  *   fx N             the same with effect N (1-15)
+ *   region LO HI [N] samples LO to HI of the timeline, twice, with effect N
  *   sweep            the left knob from one end to the other over 30 seconds
  * Writes 8kHz, 16-bit mono.
  */
@@ -153,6 +154,10 @@ int main(int argc, char **argv)
   } else if (!strcmp(what, "fx")) {
     fixed_value = 0;
     play(clips, CELP_PIECES, clip_samples, fixed, 0, value);
+  } else if (!strcmp(what, "region")) { /* region LO HI [effect]: those 8kHz samples of the timeline, twice */
+    fixed_value = 0;
+    int32_t lo = atoi(argv[3]) / CELP_SUB, hi = atoi(argv[4]) / CELP_SUB;
+    play(lo, hi, 2L * (hi - lo) * CELP_SUB, fixed, 0, argc > 5 ? atoi(argv[5]) : 0);
   } else if (!strcmp(what, "sweep")) {
     play(clips, CELP_PIECES, 30L * CELP_RATE, sweep, 0, 0);
   } else {
