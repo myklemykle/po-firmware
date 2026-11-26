@@ -255,6 +255,7 @@ typedef struct {
   int8_t formant;     /* B: the right knob, -127 to 127 */
   int8_t started;     /* B: its first piece is under way */
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
+  int8_t follows;     /* A, under effect 14 on B: started by a B note, and sounding while B does */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -584,6 +585,10 @@ volatile struct {
   uint32_t warps_left;
 } worst_block;
 
+#define B_COMP_TARGET 16384 /* half full scale: B's peaks are brought toward it */
+#define B_COMP_BOOST (4096 * 4) /* Q12: at most 12dB up, so silence and hiss stay down */
+#define B_COMP_RELEASE 10    /* and falls 1/1024 a sample: about 130ms */
+
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
  * depends on its speed and formants. 0 once it's fading out. */
 #define LOAD_BUDGET 36000 /* of 65536: room left for the mixing, and pieces starting together */
@@ -749,6 +754,19 @@ void audio_render_block(int16_t *out, int n)
     }
   }
   shed_load(-1); /* the knobs can take a voice somewhere dearer */
+  int effect = fx_now(INSTRUMENT_DRUMS);
+  int b_sounding = 0;
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    b_sounding |= v->instrument == INSTRUMENT_DRUMS && (v->samples_left > 0 || v->amp > 0 || v->preparing);
+  }
+  for (int i = 0; i < VOICES; i++) { /* A following B ends with it */
+    voice_t *v = &voices[i];
+    if (v->follows && (!b_sounding || effect != CELP_FX_SIDE_A)) {
+      v->follows = 0;
+      v->samples_left = 0;
+    }
+  }
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
   uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
@@ -778,7 +796,6 @@ void audio_render_block(int16_t *out, int n)
     outputs_per_step = (uint32_t)(0x100000000ULL / bus_step);
   }
   int steps = (int)((bus_up.clock + (uint32_t)n * bus_step) >> 16);
-  int effect = fx_now(INSTRUMENT_DRUMS);
   celp_warps_left = 2; /* formant moves this block, about 7500 cycles each; more wait a step */
   for (int j = 0; j < steps; j++) {
     bus[j] = 0;
@@ -818,6 +835,20 @@ void audio_render_block(int16_t *out, int n)
       bus[j] = celp_comb(&ring, bus[j] >> 3, ring_lag) << 3;
     }
   }
+  /* B's compressor: so speech, which comes and goes, can stand up to A's steady tones. The
+   * bus's level follows its peaks (at once up, slowly down) and its gain brings them toward
+   * B_COMP_TARGET, by up to B_COMP_BOOST, and down for anything above. */
+  static int32_t comp_env, comp_gain = 4096;
+  for (int j = 0; j < steps; j++) {
+    int32_t x = bus[j], ax = x < 0 ? -x : x;
+    comp_env = ax > comp_env ? ax : comp_env - (comp_env >> B_COMP_RELEASE) - (comp_env > 0);
+    int32_t want = comp_env > B_COMP_TARGET / (B_COMP_BOOST / 4096) ? (int32_t)(((uint32_t)B_COMP_TARGET << 12) / (uint32_t)comp_env) /* 32 bits: one udiv */
+                                                                  : B_COMP_BOOST;
+    /* down at once, so nothing gets past the target (a tone ringing in a formant under effect
+     * 14 jumps faster than any attack), and up gently */
+    comp_gain = want < comp_gain ? want : comp_gain + ((want - comp_gain) >> 8);
+    bus[j] = (int32_t)(((int64_t)x * comp_gain) >> 12);
+  }
   celp_clock += (uint32_t)steps;
   int32_t *drums = part[INSTRUMENT_DRUMS];
   for (int k = 0, j = 0; k < n; k++) { /* the bus, up to the output rate */
@@ -833,8 +864,12 @@ void audio_render_block(int16_t *out, int n)
   render_profile.cycles[5] += t3 - t1;
   t1 = t3;
   int talking = talk.active;
+  static int32_t a_dry = 256; /* under effect 14 A's heard only through B: fading out over 5ms */
+  int32_t a_want = effect == CELP_FX_SIDE_A ? 0 : 256;
   for (int k = 0; k < n; k++) {
     int32_t mix = 0;
+    a_dry += (a_want > a_dry) - (a_want < a_dry);
+    part[INSTRUMENT_TONES][k] = (part[INSTRUMENT_TONES][k] * a_dry) >> 8;
     for (int inst = 0; inst < STORE_LAYERS; inst++) {
       int32_t p = (part[inst][k] * gain[inst]) >> 8;
       int32_t level = p < 0 ? -p : p, was = level_peak[inst];
@@ -887,7 +922,7 @@ void AES_IRQHandler(void)
  * A drum plays from and to these points on the kit's timeline. Its decoder's first excitation
  * is made with interrupts on: called from the sequencer or the keys, that's below the audio's
  * level, so it doesn't make the audio late however many start at once. */
-static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to)
+static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to)
 {
   int use = -1;
 
@@ -907,7 +942,7 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   for (int i = 0; use < 0 || i < VOICES; i++) {
     if (i == VOICES) {
       __enable_irq();
-      return; /* every voice being started: can't happen with fewer than VOICES callers */
+      return -1; /* every voice being started: can't happen with fewer than VOICES callers */
     }
     if (!voices[i].preparing && (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
       use = i;
@@ -915,6 +950,7 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   }
   voice_t *v = &voices[use];
   v->preparing = 1;
+  v->follows = 0;
   v->samples_left = 0; /* silent, so the audio leaves it be */
   v->amp = 0;
   v->sound = s;
@@ -962,11 +998,12 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   fired |= 1U << s;
   shed_load(use);
   __enable_irq();
+  return use;
 }
 
-static void start_voice_on(int inst, int s, int held)
+static int start_voice_on(int inst, int s, int held)
 {
-  start_voice_at(inst, s, held, 0, region_start[s], region_end[s]);
+  return start_voice_at(inst, s, held, 0, region_start[s], region_end[s]);
 }
 
 /* A finger plays the current instrument. */
@@ -1036,18 +1073,47 @@ static void schedule_next_step(void)
   RTC->COMP0 = next_tick;
 }
 
+/* Under effect 14 B's voices play A, so A's notes move to B's: each B note starts A's latest
+ * notes (those on the last step of A's pattern with any, at or before this one, going round),
+ * in place of the last B note's, and they sound as long as B does. A's own steps start nothing
+ * meanwhile. */
 static void fire_step(void)
 {
   samples_into_step = 0;
-  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+  int talkbox = sides[INSTRUMENT_TONES].playing && sides[INSTRUMENT_DRUMS].playing &&
+                fx_now(INSTRUMENT_DRUMS) == CELP_FX_SIDE_A;
+  int b_notes = 0;
+  for (int inst = STORE_LAYERS - 1; inst >= 0; inst--) { /* B first, for A to follow */
     uint16_t bits = layers[inst][sides[inst].pattern][step] & (uint16_t)~skip_next_step[inst];
     skip_next_step[inst] = 0;
     if (!sides[inst].playing) {
       continue;
     }
+    if (inst == INSTRUMENT_TONES && talkbox) {
+      bits = 0;
+      for (int k = 0; b_notes && !bits && k < STEPS; k++) {
+        bits = layers[inst][sides[inst].pattern][(step + STEPS - k) % STEPS];
+      }
+      for (int i = 0; bits && i < VOICES; i++) { /* replacing those the last B note started */
+        __disable_irq();
+        if (voices[i].follows && !(bits & (1U << voices[i].sound))) {
+          voices[i].follows = 0;
+          voices[i].samples_left = 0;
+        }
+        __enable_irq();
+      }
+    }
     for (int s = 0; s < SOUNDS; s++) {
       if (bits & (1U << s)) {
-        start_voice_on(inst, s, 0);
+        int use = start_voice_on(inst, s, 0);
+        if (inst == INSTRUMENT_DRUMS) {
+          b_notes = 1;
+        } else if (talkbox && use >= 0) {
+          __disable_irq();
+          voices[use].samples_left = HELD_FOREVER;
+          voices[use].follows = 1;
+          __enable_irq();
+        }
       }
     }
   }
@@ -2313,7 +2379,7 @@ static void sleep_until_key(void)
   RTC->IFC = RTC_IFC_COMP1;
   RTC->IEN |= RTC_IEN_COMP1;
   SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
-  while (!keys_raw()) {
+  while (!keys_raw() && (futel_mailbox >> 24) != 0xC1 && (futel_mailbox >> 24) != 0xC2) {
     clock_update();
     if ((int)(clock_seconds / 60) != shown) {
       shown = (int)(clock_seconds / 60);

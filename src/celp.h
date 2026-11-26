@@ -501,8 +501,8 @@ static void celp_plan_levels(celp_voice_t *v, const celp_frame_t *frames, int32_
     scale = scale * rms / CELP_SAW_RMS;
     break;
   case CELP_SOURCE_EXT:
-    /* at half: a tone through a resonance comes out louder than the excitation would */
-    scale = celp_ext_rms >= CELP_EXT_FLOOR ? scale * rms / (2 * (int32_t)celp_ext_rms) : 0;
+    /* at the excitation's level (futel's compressor catches a tone ringing in a resonance) */
+    scale = celp_ext_rms >= CELP_EXT_FLOOR ? scale * rms / (int32_t)celp_ext_rms : 0;
     break;
   }
   p->scale = (int32_t)scale;
