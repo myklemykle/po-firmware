@@ -2445,7 +2445,6 @@ int main(void)
 #endif
   clock_init_from_build();
   led_scan_start();
-  trigger(0);
 
   for (;;) {
     uint32_t keys = keys_read();
