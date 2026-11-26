@@ -104,15 +104,17 @@ int automation_save(void)
   return 0;
 }
 
-int automation_value(int pattern, int sound, int param, int point, int fraction)
+int automation_value(int pattern, int sound, int param, int point, int fraction, int base)
 {
   int lane = lane_of[pattern][sound][param];
 
   if (lane == NO_LANE) {
-    return 0;
+    return base;
   }
   int a = image.points[lane][point % AUTO_POINTS];
   int b = image.points[lane][(point + 1) % AUTO_POINTS];
+  a = a == AUTO_UNSET ? base : a;
+  b = b == AUTO_UNSET ? base : b;
   return a + ((b - a) * fraction) / 256;
 }
 
@@ -127,7 +129,7 @@ int automation_write(int pattern, int sound, int param, int point, int value)
       return -1;
     }
     for (int i = 0; i < AUTO_POINTS; i++) {
-      image.points[lane][i] = 0;
+      image.points[lane][i] = AUTO_UNSET;
     }
     image.keys[lane] = lane_key(pattern, sound, param);
     lane_of[pattern][sound][param] = (uint8_t)lane;
@@ -151,16 +153,21 @@ void automation_move_to_instrument(int instrument)
   __enable_irq();
 }
 
-void automation_clear_lane(int pattern, int sound, int kind)
+int automation_clear_lane(int pattern, int sound, int kind)
 {
+  int cleared = 0;
   __disable_irq();
-  int lane = lane_of[pattern][sound][kind];
-  if (lane != NO_LANE) {
-    image.keys[lane] = LANE_FREE;
-    lane_of[pattern][sound][kind] = NO_LANE;
-    dirty = 1;
+  for (int s = sound < 0 ? 0 : sound; s < (sound < 0 ? 16 : sound + 1); s++) { /* -1: every sound */
+    int lane = lane_of[pattern][s][kind];
+    if (lane != NO_LANE) {
+      image.keys[lane] = LANE_FREE;
+      lane_of[pattern][s][kind] = NO_LANE;
+      dirty = 1;
+      cleared++;
+    }
   }
   __enable_irq();
+  return cleared;
 }
 
 int automation_copy_pattern(int from, int to, int instrument)

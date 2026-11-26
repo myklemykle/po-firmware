@@ -62,7 +62,8 @@
  *                        backwards from a quarter up to 16 times. The right moves the formants
  *                        down or up without the voice's pitch: a giant to a chipmunk
  *   knobs, holding write while playing
- *                        same, for every sound that's sounding
+ *                        same, for every sound that's sounding; once turned, a knob keeps
+ *                        recording where it rests until write is let go
  *   numbers + knobs, on B
  *                        while playing, change those sounds' speed and formants as they play, for
  *                        as long as the keys are held; with write held too, it records. While
@@ -252,6 +253,7 @@ typedef struct {
   int32_t speed;
   int8_t formant;     /* B: the right knob, -127 to 127 */
   int8_t started;     /* B: its first piece is under way */
+  int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -385,7 +387,7 @@ static int32_t param_target(const voice_t *v, int param, int point, int fraction
     return live_value[v->instrument][v->sound][param] * 256;
   }
   if (recording_on[v->instrument][v->sound][param]) { /* as the recording will play it */
-    int value = base + recording_value[v->instrument][v->sound][param];
+    int value = recording_value[v->instrument][v->sound][param]; /* replacing base, as it records */
     return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
   }
   /* Recorded moves belong to a place in the pattern, which a stopped side doesn't have: stopped,
@@ -394,7 +396,7 @@ static int32_t param_target(const voice_t *v, int param, int point, int fraction
     return base * 256;
   }
   int kind = KIND(param, v->instrument);
-  int value = base + automation_value(sides[v->instrument].pattern, v->sound, kind, point, fraction);
+  int value = automation_value(sides[v->instrument].pattern, v->sound, kind, point, fraction, base);
   return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
 }
 
@@ -563,6 +565,55 @@ static int32_t talk_render(void)
 volatile struct {
   uint32_t cycles[6], samples[2], synth_steps;
 } render_profile;
+static volatile uint32_t load_shed; /* for a debugger: voices faded out to keep within LOAD_BUDGET */
+
+/* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
+ * depends on its speed and formants. 0 once it's fading out. */
+#define LOAD_BUDGET 36000 /* of 65536: room left for the mixing, and pieces starting together */
+static int32_t voice_load(const voice_t *v)
+{
+  if (v->samples_left == 0) {
+    return 0;
+  }
+  if (v->instrument != INSTRUMENT_DRUMS) {
+    return 3200;
+  }
+  int32_t load;
+  if (v->speed < 0) {
+    load = 12800; /* each piece made from a little before it, and twice over for the filter */
+  } else { /* a piece's excitation for each piece passed, up to a fresh start's worth */
+    int32_t speed = v->speed < 0x10000 ? 0x10000 : (v->speed > 9 * 0x10000 ? 9 * 0x10000 : v->speed);
+    load = 5800 + ((speed * 500) >> 16);
+  }
+  return v->formant ? load + 2100 : load;
+}
+
+/* Over the budget, B's oldest voices fade out (all but keep, if that's one), so the rest play
+ * clean rather than everything breaking up. Called with the audio's interrupt level or masked. */
+static void shed_load(int keep)
+{
+  int32_t load = 0;
+  for (int i = 0; i < VOICES; i++) {
+    load += voice_load(&voices[i]);
+  }
+  while (load > LOAD_BUDGET) {
+    int oldest = -1;
+    for (int i = 0; i < VOICES; i++) {
+      voice_t *v = &voices[i];
+      if (i != keep && v->instrument == INSTRUMENT_DRUMS && v->samples_left > 0
+          && (oldest < 0 || (int32_t)(v->started_at - voices[oldest].started_at) < 0)) {
+        oldest = i;
+      }
+    }
+    if (oldest < 0) {
+      return;
+    }
+    load -= voice_load(&voices[oldest]);
+    voices[oldest].samples_left = 0;
+    voices[oldest].held = 0;
+    load_shed++;
+  }
+}
 
 /* B's voices are made together at the decoder's 8kHz, into one bus that's then brought up to the
  * output rate once: per voice, that's a decoder step every 6 output samples and no more. */
@@ -672,6 +723,7 @@ void audio_render_block(int16_t *out, int n)
       animate_voice(&voices[i], 0);
     }
   }
+  shed_load(-1); /* the knobs can take a voice somewhere dearer */
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
@@ -700,6 +752,7 @@ void audio_render_block(int16_t *out, int n)
   }
   int steps = (int)((bus_up.clock + (uint32_t)n * bus_step) >> 16);
   int effect = fx_now(INSTRUMENT_DRUMS);
+  celp_warps_left = 2; /* formant moves this block, about 7500 cycles each; more wait a step */
   for (int j = 0; j < steps; j++) {
     bus[j] = 0;
   }
@@ -771,33 +824,39 @@ void audio_render_block(int16_t *out, int n)
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
- * A drum plays from and to these points on the kit's timeline. */
+ * A drum plays from and to these points on the kit's timeline. Its decoder's first excitation
+ * is made with interrupts on: called from the sequencer or the keys, that's below the audio's
+ * level, so it doesn't make the audio late however many start at once. */
 static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to)
 {
   int use = -1;
 
   __disable_irq();
   for (int i = 0; i < VOICES; i++) {
-    if (voices[i].sound == s && voices[i].instrument == inst) {
+    if (voices[i].sound == s && voices[i].instrument == inst && !voices[i].preparing) {
       use = i;
     }
   }
   /* Otherwise a silent voice, and failing that the one that started longest ago: cutting off
    * a voice clicks, so never one still sounding while another is free. */
   for (int i = 0; use < 0 && i < VOICES; i++) {
-    if (voices[i].samples_left == 0 && voices[i].amp <= 0) {
+    if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
       use = i;
     }
   }
-  if (use < 0) {
-    use = 0;
-    for (int i = 1; i < VOICES; i++) {
-      if ((int32_t)(voices[i].started_at - voices[use].started_at) < 0) {
-        use = i;
-      }
+  for (int i = 0; use < 0 || i < VOICES; i++) {
+    if (i == VOICES) {
+      __enable_irq();
+      return; /* every voice being started: can't happen with fewer than VOICES callers */
+    }
+    if (!voices[i].preparing && (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
+      use = i;
     }
   }
   voice_t *v = &voices[use];
+  v->preparing = 1;
+  v->samples_left = 0; /* silent, so the audio leaves it be */
+  v->amp = 0;
   v->sound = s;
   v->instrument = inst;
   v->plain = plain;
@@ -816,6 +875,11 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   animate_voice(v, 1);
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
     v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
+    if (v->speed >= 0) { /* (backwards, the first piece is quiet while the next is made) */
+      __enable_irq();
+      celp_excite_to(&v->celp, celp_frames, v->piece_pos >> 16, CELP_WARM);
+      __disable_irq();
+    }
   }
   if (held || plain || inst == INSTRUMENT_DRUMS) {
     v->samples_left = HELD_FOREVER; /* a drum ends with its region */
@@ -823,11 +887,13 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
     int fraction;
     int point = position(&fraction);
     int kind = KIND(PARAM_LENGTH, inst);
-    v->samples_left = length_samples(automation_value(sides[inst].pattern, s, kind, point, fraction), inst, s);
+    v->samples_left = length_samples(automation_value(sides[inst].pattern, s, kind, point, fraction, 0), inst, s);
   }
   v->held = held;
   v->started_at = sample_clock;
+  v->preparing = 0;
   fired |= 1U << s;
+  shed_load(use);
   __enable_irq();
 }
 
@@ -1833,6 +1899,10 @@ static void recording_off(int param)
   }
 }
 
+/* Turned while write is held, a knob keeps recording, still or not, until write is let go: as on
+ * other POs, so holding write through a pattern sets every note that passes. */
+static int knob_latched[AUTO_PARAMS];
+
 /* A knob only records once it moves from where it was when recording became possible. */
 static void record_knob_disarm(void)
 {
@@ -1841,6 +1911,7 @@ static void record_knob_disarm(void)
     last_knob[a] = -1;
     knob_active_ms[a] = 0;
     last_point[a] = -1;
+    knob_latched[a] = 0;
     recording_off(a);
   }
 }
@@ -1867,11 +1938,15 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   if (last_knob[param] < 0) {
     last_knob[param] = knob;
   }
+  if (!holding_write) {
+    knob_latched[param] = 0;
+  }
   int moved = knob - last_knob[param];
   if (moved > KNOB_NOISE || moved < -KNOB_NOISE) {
     last_knob[param] = knob;
     active_ms[param] = KNOB_ACTIVE_MS;
-  } else if (active_ms[param] > 0) {
+    knob_latched[param] = holding_write;
+  } else if (active_ms[param] > 0 && !knob_latched[param]) {
     active_ms[param] -= KNOB_MS;
   }
   if (active_ms[param] <= 0) {
@@ -2135,6 +2210,7 @@ static void save_changes(void)
 
 /* Saving stalls the CPU, and with it audio, so it waits for every sound to finish. */
 static int save_wanted;
+volatile uint32_t futel_mailbox; /* see the main loop */
 
 static int all_silent(void)
 {
@@ -2200,6 +2276,7 @@ static void sleep_until_key(void)
 /* For a debugger: cycles each part of the decoder takes, measured at boot with interrupts off. */
 volatile struct {
   uint32_t excite, plan, plan_formant, postfilter_plan, advance, advance_back, sample, sample_back, sink;
+  uint32_t cases[6][3]; /* per piece: cycles in all, the most at its start, the most in a sample */
 } celp_bench;
 
 static void celp_benchmark(void)
@@ -2260,6 +2337,32 @@ static void celp_benchmark(void)
   }
   celp_bench.advance_back = adv / 200;
   celp_bench.sample_back = smp / (200 * CELP_SUB);
+  /* What patterns can ask for: 16x either way (a jump every piece), and the formants moved. */
+  static const struct { int8_t step, formant; } cases[6] = { { 1, 0 }, { 16, 0 }, { -1, 0 }, { -14, 0 }, { 1, -110 }, { -1, -110 } };
+  for (int c = 0; c < 6; c++) {
+    celp_start(&v);
+    fx.formant = cases[c].formant;
+    uint32_t all = 0, most_start = 0, most_sample = 0;
+    int32_t at = cases[c].step > 0 ? 100 : 6600;
+    for (int i = 0; i < 100; i++) {
+      t = DWT->CYCCNT;
+      celp_advance(&v, celp_frames, CELP_FRAMES, at, at + cases[c].step, cases[c].step < 0, &fx);
+      uint32_t d = DWT->CYCCNT - t;
+      all += d;
+      most_start = i > 2 && d > most_start ? d : most_start;
+      for (int j = 0; j < CELP_SUB; j++) {
+        t = DWT->CYCCNT;
+        sink += celp_sample(&v, 0, 0);
+        d = DWT->CYCCNT - t;
+        all += d;
+        most_sample = i > 2 && d > most_sample ? d : most_sample;
+      }
+      at += cases[c].step;
+    }
+    celp_bench.cases[c][0] = all / 100;
+    celp_bench.cases[c][1] = most_start;
+    celp_bench.cases[c][2] = most_sample;
+  }
   celp_bench.sink = (uint32_t)sink;
   __enable_irq();
 }
@@ -2599,6 +2702,23 @@ int main(void)
       record_knob_disarm();
     }
 
+    /* A debugger's way to edit patterns: write futel_mailbox over SWD while stopped.
+     *   0xC1 << 24 | params << 16 | patterns   clear B's recorded moves: params bit 0 speed,
+     *                                          bit 1 formants; patterns a mask, bit 0 pattern 1
+     * Answers 0x1C << 24 | lanes cleared, and saves. */
+    if ((futel_mailbox >> 24) == 0xC1 && !playing) {
+      uint32_t m = futel_mailbox;
+      int cleared = 0;
+      for (int p = 0; p < 16; p++) {
+        for (int a = 0; a < AUTO_PARAMS && (m >> p & 1); a++) {
+          if (m >> (16 + a) & 1) {
+            cleared += automation_clear_lane(p, -1, KIND(a, INSTRUMENT_DRUMS));
+          }
+        }
+      }
+      futel_mailbox = 0x1CUL << 24 | (uint32_t)cleared;
+      save_wanted = 1;
+    }
     if (save_wanted && !playing && all_silent() && !talk.active) { /* saving stalls audio */
       save_wanted = 0;
       save_changes();

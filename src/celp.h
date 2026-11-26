@@ -45,6 +45,9 @@
 #define CELP_WARM_BACK 6 /* and before each backwards piece: fewer, as there's one every piece */
 #define CELP_BACK_LIFT 6144 /* Q12: what a backwards piece's shorter warm-up leaves its level short by */
 #define CELP_REV_WARM CELP_SUB /* samples of the piece before, to settle the filter for a backwards piece */
+#define CELP_REV_STAGES 14 /* a backwards piece's first steps, for making the next one's excitation and
+                              plan (CELP_WARM_BACK + 2 of them, and a few to wait for a warp); its
+                              samples come in the rest, each written after the one it replaces is read */
 #define CELP_HIST CELP_LAG_MAX
 #define CELP_PF_NUM 6 /* the postfilter's taps: A(z/0.55)'s, and A(z/0.7)'s */
 #define CELP_PF_DEN 8
@@ -107,12 +110,25 @@ typedef struct {
   int32_t tilt, tilt_prev;                /* Q15 */
   int32_t agc, agc_target;                /* Q12 */
   uint32_t e_in, e_out;                   /* this piece's levels in and out */
-  /* Backwards: the piece playing, reversed, with the next made into it behind the reading */
+  /* Forward, the playing piece's excitation, which frees hist to be made ahead toward the next.
+   * Backwards, the piece playing, reversed, with the next made into it behind the reading. */
   int16_t rev[CELP_SUB];
   int8_t rev_up;     /* reading it upward */
   int8_t rev_ready;  /* it holds the piece playing */
   int32_t rev_piece; /* the piece being made, or -1 */
   int rev_made;      /* samples of it made, warm-up included */
+  int8_t rev_planned; /* its filter's worked out (into now) */
+  /* Work spread over a piece's samples rather than all at its start: the excitation made a piece a
+   * step toward ahead (or -1), from silence at ahead_cold first if that's not -1. */
+  int32_t ahead, ahead_cold;
+  const celp_frame_t *frames; /* and the rest of what celp_advance was given, for that work */
+  uint32_t frame_count;
+  celp_fx_t fx;
+  /* Forward, the next piece's filter worked out during this one: for want (or -1), into next_k
+   * with its flatnesses, once next is want. */
+  int32_t want, next;
+  int16_t next_k[CELP_ORDER];
+  uint32_t next_flat, next_real;
   /* Holding the filter: for how many more pieces, and its flatness, for its loudness */
   int held_left;
   uint32_t held_flat;
@@ -233,6 +249,8 @@ static inline void celp_start(celp_voice_t *v)
   v->noise = noise;
   v->decoded = -1;
   v->rev_piece = -1;
+  v->ahead = v->ahead_cold = -1;
+  v->want = v->next = -1;
   v->agc = v->agc_target = 4096;
   v->at = CELP_SUB; /* a piece is due: the caller's first celp_advance says which */
 }
@@ -284,6 +302,28 @@ static void celp_excite_to(celp_voice_t *v, const celp_frame_t *frames, int32_t 
   memset(v->hist, 0, sizeof v->hist);
   for (int32_t i = idx > warm ? idx - warm : 0; i <= idx; i++) {
     celp_excite(v, frames, i);
+  }
+}
+
+/* Where the excitation must get to, planned at a piece's start the way celp_excite_to would go
+ * there then, but made a piece at a time by celp_ahead_step as the piece plays. */
+static void celp_ahead_plan(celp_voice_t *v, int32_t target, int32_t final, int32_t warm)
+{
+  int near = v->decoded >= 0 && final >= v->decoded && final - v->decoded <= warm + 1;
+  v->ahead = target >= 0 && (target > v->decoded || !near) ? target : -1;
+  v->ahead_cold = v->ahead >= 0 && !near ? (final > warm ? final - warm : 0) : -1;
+}
+
+static void celp_ahead_step(celp_voice_t *v)
+{
+  if (v->ahead_cold >= 0) {
+    memset(v->hist, 0, sizeof v->hist);
+    v->decoded = v->ahead_cold - 1;
+    v->ahead_cold = -1;
+  }
+  celp_excite(v, v->frames, v->decoded + 1);
+  if (v->decoded >= v->ahead) {
+    v->ahead = -1;
   }
 }
 
@@ -373,60 +413,68 @@ static uint32_t celp_flatness(const int16_t *k)
 #define CELP_PINK_RMS 54109 /* of the pink noise below, measured */
 #define CELP_EXT_FLOOR 64   /* an outside source quieter than this is silence */
 
-/* A piece's filter and levels: the frame's coefficients between its neighbours', the effects, and
- * the scale its source goes into the filter at. Held, the filter is the last one planned. */
-static void celp_plan(celp_voice_t *v, const celp_frame_t *frames, uint32_t frame_count, int32_t idx,
-                      const celp_fx_t *fx, celp_piece_t *p)
+/* A piece's filter: the frame's coefficients between its neighbours', and the effects, into k
+ * with its flatness, and the real one's. 0 if it's being held: the last filter planned stays. */
+static int celp_plan_k(celp_voice_t *v, const celp_frame_t *frames, uint32_t frame_count, int32_t idx,
+                       const celp_fx_t *fx, int16_t *k, uint32_t *flat_out, uint32_t *real_out)
 {
   static const uint8_t toward[CELP_SUBS] = { 3, 1, 1, 3 }; /* eighths of the way to the neighbour */
   uint32_t n = (uint32_t)idx >> 2, s = (uint32_t)idx & 3;
   uint32_t other = s < 2 ? (n ? n - 1 : 0) : (n + 1 < frame_count ? n + 1 : n);
-  int16_t k[CELP_ORDER];
   for (int i = 0; i < CELP_ORDER; i++) {
     int32_t a = celp_k_table[frames[n].k[i] + 128], b = celp_k_table[frames[other].k[i] + 128];
     k[i] = (int16_t)(a + (((b - a) * toward[s]) >> 3));
   }
   uint32_t real = celp_flatness(k), flat = real;
+  *real_out = real;
   if (fx->filter != CELP_FILTER_FREEZE) {
     v->held_left = 0;
   }
   if (fx->filter == CELP_FILTER_FREEZE && v->held_left > 0) {
-    v->held_left--; /* p->a stays as it was */
-    flat = v->held_flat;
-  } else {
-    switch (fx->filter) {
-    case CELP_FILTER_MORPH: {
-      const int16_t *t = celp_vowel_k[fx->vowel < CELP_VOWELS ? fx->vowel : 0];
-      for (int i = 0; i < CELP_ORDER; i++) {
-        k[i] = (int16_t)(k[i] + (((t[i] - k[i]) * fx->amount) >> 8));
-      }
-      break;
-    }
-    case CELP_FILTER_EXAGGERATE: /* 1.6 times as far from the average, kept to 0.97: past that
-                                    the resonances ring loud enough to clip */
-      for (int i = 0; i < CELP_ORDER; i++) {
-        int32_t x = celp_mean_k[i] + (((k[i] - celp_mean_k[i]) * 410) >> 8);
-        k[i] = (int16_t)(x > 31785 ? 31785 : (x < -31785 ? -31785 : x));
-      }
-      break;
-    case CELP_FILTER_FLIP:
-      for (int i = 2; i < CELP_ORDER; i++) {
-        k[i] = (int16_t)-k[i];
-      }
-      break;
-    }
-    if (fx->formant) {
-      celp_warp(k, -(int32_t)fx->formant * 9830 / 127); /* up to 0.3 either way */
-    }
-    if (fx->filter != CELP_FILTER_PLAIN || fx->formant) {
-      flat = celp_flatness(k);
-    }
-    if (fx->filter == CELP_FILTER_FREEZE) {
-      v->held_left = fx->hold - 1;
-      v->held_flat = flat;
-    }
-    celp_k_to_a(k, p->a);
+    v->held_left--;
+    *flat_out = v->held_flat;
+    return 0;
   }
+  switch (fx->filter) {
+  case CELP_FILTER_MORPH: {
+    const int16_t *t = celp_vowel_k[fx->vowel < CELP_VOWELS ? fx->vowel : 0];
+    for (int i = 0; i < CELP_ORDER; i++) {
+      k[i] = (int16_t)(k[i] + (((t[i] - k[i]) * fx->amount) >> 8));
+    }
+    break;
+  }
+  case CELP_FILTER_EXAGGERATE: /* 1.6 times as far from the average, kept to 0.97: past that
+                                  the resonances ring loud enough to clip */
+    for (int i = 0; i < CELP_ORDER; i++) {
+      int32_t x = celp_mean_k[i] + (((k[i] - celp_mean_k[i]) * 410) >> 8);
+      k[i] = (int16_t)(x > 31785 ? 31785 : (x < -31785 ? -31785 : x));
+    }
+    break;
+  case CELP_FILTER_FLIP:
+    for (int i = 2; i < CELP_ORDER; i++) {
+      k[i] = (int16_t)-k[i];
+    }
+    break;
+  }
+  if (fx->formant) {
+    celp_warp(k, -(int32_t)fx->formant * 9830 / 127); /* up to 0.3 either way */
+  }
+  if (fx->filter != CELP_FILTER_PLAIN || fx->formant) {
+    flat = celp_flatness(k);
+  }
+  if (fx->filter == CELP_FILTER_FREEZE) {
+    v->held_left = fx->hold - 1;
+    v->held_flat = flat;
+  }
+  *flat_out = flat;
+  return 1;
+}
+
+/* The rest of a piece's plan, once its filter's in p->a: the scale its source goes into the
+ * filter at, from the flatnesses celp_plan_k gave. The piece's excitation must end hist. */
+static void celp_plan_levels(celp_voice_t *v, const celp_frame_t *frames, int32_t idx, const celp_fx_t *fx,
+                             celp_piece_t *p, uint32_t flat, uint32_t real)
+{
   /* A changed filter at the real one's loudness: the excitation times sqrt(flatness ratio). */
   int32_t gain = 4096;
   if (flat != real) {
@@ -455,7 +503,66 @@ static void celp_plan(celp_voice_t *v, const celp_frame_t *frames, uint32_t fram
     break;
   }
   p->scale = (int32_t)scale;
-  p->lag = frames[n].sub[s].lag;
+  p->lag = frames[idx >> 2].sub[idx & 3].lag;
+}
+
+/* A piece's filter and levels. Held, the filter is the last one planned. */
+static void celp_plan(celp_voice_t *v, const celp_frame_t *frames, uint32_t frame_count, int32_t idx,
+                      const celp_fx_t *fx, celp_piece_t *p)
+{
+  int16_t k[CELP_ORDER];
+  uint32_t flat, real;
+  if (celp_plan_k(v, frames, frame_count, idx, fx, k, &flat, &real)) {
+    celp_k_to_a(k, p->a);
+  }
+  celp_plan_levels(v, frames, idx, fx, p, flat, real);
+}
+
+/* Moving the formants costs a lot (celp_warp), so a block allows only so many, which the caller
+ * sets as each block starts; a piece that's due one waits a step or two for it. 255: no limit. */
+static uint8_t celp_warps_left = 255;
+static inline int celp_may_warp(const celp_voice_t *v, int must)
+{
+  if (!v->fx.formant) {
+    return 1;
+  }
+  if (celp_warps_left) {
+    celp_warps_left--;
+    return 1;
+  }
+  return must;
+}
+
+/* Whether the postfilter's taps (Q11) fit in 16 bits and its denominator, as many taps of it as run,
+ * is stable: stepped down to reflection coefficients, each kept under 0.99. */
+static int celp_pf_sound(const int32_t *n, const int32_t *d)
+{
+  int32_t a[CELP_PF_DEN];
+  for (int i = 0; i < CELP_ORDER; i++) {
+    if (n[i] > 32767 || n[i] < -32768 || d[i] > 32767 || d[i] < -32768) {
+      return 0;
+    }
+  }
+  for (int i = 0; i < CELP_PF_DEN; i++) {
+    a[i] = d[i] << 4; /* Q15 */
+  }
+  for (int m = CELP_PF_DEN; m >= 1; m--) {
+    int32_t km = a[m - 1];
+    if (km > 32440 || km < -32440) {
+      return 0;
+    }
+    int32_t inv = (int32_t)((1UL << 30) / (uint32_t)(32768 - ((km * km) >> 15))); /* Q15 */
+    for (int i = 1; i <= m / 2; i++) {
+      int32_t lo = a[i - 1], hi = a[m - i - 1];
+      if (i == m - i) {
+        a[i - 1] = (int32_t)(((int64_t)(lo - ((km * lo) >> 15)) * inv) >> 15);
+      } else {
+        a[i - 1] = (int32_t)(((int64_t)(lo - ((km * hi) >> 15)) * inv) >> 15);
+        a[m - i - 1] = (int32_t)(((int64_t)(hi - ((km * lo) >> 15)) * inv) >> 15);
+      }
+    }
+  }
+  return 1;
 }
 
 /* The postfilter's coefficients for a piece's filter, and its tilt fix: how much the postfilter's
@@ -464,9 +571,23 @@ static void celp_postfilter_plan(celp_voice_t *v, const int32_t *a)
 {
   static const int16_t gn[CELP_ORDER] = { 18022, 9912, 5452, 2998, 1649, 907, 499, 274, 151, 83 };
   static const int16_t gd[CELP_ORDER] = { 22938, 16056, 11239, 7868, 5507, 3855, 2699, 1889, 1322, 926 };
+  /* Only the first CELP_PF_DEN taps run, in 16 bits: a filter whose formants were moved well down
+   * has taps big enough that this can come out unstable, and ring as a loud sine. So it's checked,
+   * and widened towards nothing (both gammas lowered) until it's sound. */
+  int32_t n[CELP_ORDER], d[CELP_ORDER];
   for (int i = 0; i < CELP_ORDER; i++) {
-    v->pn[i] = (int16_t)celp_clamp((int32_t)(((int64_t)a[i] * gn[i]) >> 20));
-    v->pd[i] = (int16_t)celp_clamp((int32_t)(((int64_t)a[i] * gd[i]) >> 20));
+    n[i] = (int32_t)(((int64_t)a[i] * gn[i]) >> 20);
+    d[i] = (int32_t)(((int64_t)a[i] * gd[i]) >> 20);
+  }
+  for (int tries = 0; !celp_pf_sound(n, d); tries++) {
+    for (int i = 0, g = 26214; i < CELP_ORDER; i++, g = (g * 26214) >> 15) { /* 0.8^(i+1) */
+      n[i] = tries < 4 ? (n[i] * g) >> 15 : 0;
+      d[i] = tries < 4 ? (d[i] * g) >> 15 : 0;
+    }
+  }
+  for (int i = 0; i < CELP_ORDER; i++) {
+    v->pn[i] = (int16_t)n[i];
+    v->pd[i] = (int16_t)d[i];
   }
   /* The first 8 samples of the impulse response: h[n] = pn[n] - sum pd[i] h[n - i], Q12. */
   int32_t h[8];
@@ -483,7 +604,11 @@ static void celp_postfilter_plan(celp_voice_t *v, const int32_t *a)
     r0 += a * a;
     r1 += a * b;
   }
-  v->tilt = r1 > 0 ? (int32_t)(-((int64_t)r1 * 26214) / r0) : 0; /* 0.8 of -r1/r0 */
+  while (r0 >= 65536) { /* r1 is no bigger than r0, so then 0.8 r1 fits in 32 bits */
+    r0 >>= 1;
+    r1 >>= 1;
+  }
+  v->tilt = r1 > 0 ? -(r1 * 26214) / r0 : 0; /* 0.8 of -r1/r0 */
 }
 
 /* The piece playing becomes idx, and with it backwards, the piece after it is `after` (which the
@@ -498,13 +623,42 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
   }
   v->e_in = v->e_out = 0;
   v->at = 0;
+  v->frames = frames;
+  v->frame_count = frame_count;
+  v->fx = *fx;
+  v->ahead = v->ahead_cold = -1; /* whatever's made ahead so far, decoded says how far */
   if (!backwards) {
     v->backwards = 0;
     v->rev_piece = -1;
     v->rev_ready = 0;
-    celp_excite_to(v, frames, idx, CELP_WARM);
-    celp_plan(v, frames, frame_count, idx, fx, &v->now);
+    celp_excite_to(v, frames, idx, CELP_WARM); /* a piece at most, if the last one made ahead */
+    if (v->next == idx && fx->filter != CELP_FILTER_FREEZE) { /* its filter's ready */
+      celp_k_to_a(v->next_k, v->now.a);
+      celp_plan_levels(v, frames, idx, fx, &v->now, v->next_flat, v->next_real);
+    } else {
+      celp_plan(v, frames, frame_count, idx, fx, &v->now);
+    }
     celp_postfilter_plan(v, v->now.a);
+    v->next = -1;
+    /* (Held, a filter is the one before, so it's not one to work out ahead.) */
+    v->want = after >= 0 && fx->filter != CELP_FILTER_FREEZE ? after : -1;
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    const word_t *from = (const word_t *)&v->hist[CELP_HIST - CELP_SUB];
+    word_t *to = (word_t *)v->rev;
+    if (((uintptr_t)from & 3) == 0) {
+      for (int n = 0; n < CELP_SUB / 2; n++) {
+        to[n] = from[n];
+      }
+    } else {
+      for (int n = 0; n < CELP_SUB; n++) {
+        v->rev[n] = v->hist[CELP_HIST - CELP_SUB + n];
+      }
+    }
+    /* Up to the piece before the next, leaving that last one for its start: then a speed that's
+     * changed by a piece either way still carries on from it. */
+    if (after > idx) {
+      celp_ahead_plan(v, after - 1, after, CELP_WARM);
+    }
     return;
   }
   /* What was made into the buffer plays now (its plan is still in now, for the postfilter); if
@@ -516,12 +670,12 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
   }
   v->backwards = 1;
   v->rev_piece = -1;
+  v->want = v->next = -1;
   if (after >= 0) {
-    celp_excite_to(v, frames, after, CELP_WARM_BACK);
-    celp_plan(v, frames, frame_count, after, fx, &v->now);
-    v->now.scale = (int32_t)(((int64_t)v->now.scale * CELP_BACK_LIFT) >> 12);
+    celp_ahead_plan(v, after, after, CELP_WARM_BACK);
     v->rev_piece = after;
     v->rev_made = 0;
+    v->rev_planned = 0;
     memset(v->y, 0, sizeof v->y);
   }
 }
@@ -579,15 +733,33 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
   int32_t x;
   v->saw += (uint32_t)saw_step;
   if (!v->backwards) {
-    int32_t e = v->hist[CELP_HIST - CELP_SUB + v->at];
+    int32_t e = v->rev[v->at];
+    if (v->ahead >= 0 && (v->at & 3) == 1) { /* the next pieces' excitation, a step in four */
+      celp_ahead_step(v);
+    } else if (v->want >= 0 && v->at >= 2 && celp_may_warp(v, v->at == CELP_SUB - 1)) {
+      /* and the next one's filter, with the effects as they are now */
+      celp_plan_k(v, v->frames, v->frame_count, v->want, &v->fx, v->next_k, &v->next_flat, &v->next_real);
+      v->next = v->want;
+      v->want = -1;
+    }
     if (v->now.source != CELP_SOURCE_CELP) {
       e = celp_source(v, &v->now, e, ext);
     }
     x = celp_filter(v->y, v->now.a, (int32_t)(((int64_t)e * v->now.scale) >> 16));
   } else {
     x = v->rev_ready ? v->rev[v->rev_up ? v->at : CELP_SUB - 1 - v->at] : 0;
-    if (v->rev_piece >= 0) { /* make the next piece, behind the reading */
-      int target = (v->at + 1) * (CELP_SUB + CELP_REV_WARM) / CELP_SUB;
+    if (v->rev_piece >= 0 && v->ahead >= 0) { /* make the next piece, behind the reading: its
+                                                  excitation a piece a step, then its filter, */
+      celp_ahead_step(v);
+    } else if (v->rev_piece >= 0 && !v->rev_planned) {
+      if (celp_may_warp(v, v->at >= CELP_REV_STAGES - 1)) { /* or wait a step for it */
+        celp_plan(v, v->frames, v->frame_count, v->rev_piece, &v->fx, &v->now);
+        v->now.scale = (int32_t)(((int64_t)v->now.scale * CELP_BACK_LIFT) >> 12);
+        v->rev_planned = 1;
+      }
+    } else if (v->rev_piece >= 0) { /* then the samples, spread over the rest */
+      int target = v->at < CELP_REV_STAGES ? 0
+                   : (v->at + 1 - CELP_REV_STAGES) * (CELP_SUB + CELP_REV_WARM) / (CELP_SUB - CELP_REV_STAGES);
       while (v->rev_made < target) {
         int s = v->rev_made - CELP_REV_WARM;
         int32_t e = v->hist[CELP_HIST - CELP_SUB + s];
