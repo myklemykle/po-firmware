@@ -38,11 +38,13 @@ GA_LEVELS, GA_TOP = 16, 1.4
 GC_LEVELS, GC_STEP_DB = 16, 4.0  # magnitudes, from the top down
 BOOK_SIZE, PULSES = 512, 10
 PEAK = 0.85               # of full scale, for the speech going in
-VOWELS = {  # F1-F5 of typical adult vowels, the order celp.h's CELP_VOWEL_* go in
-    "ah": (750, 1200, 2500, 3300, 3750), "ee": (300, 2300, 3000, 3500, 3800),
-    "eh": (550, 1800, 2500, 3300, 3750), "oo": (320, 850, 2400, 3300, 3750),
-    "er": (490, 1350, 1690, 3300, 3750),  # r-coloured: F3 pulled down near F2
+VOWELS = {  # F1-F4 of typical adult vowels, the order celp.h's CELP_VOWEL_* go in
+    "ah": (750, 1200, 2500, 3300), "ee": (300, 2300, 3000, 3500),
+    "eh": (550, 1800, 2500, 3300), "oo": (320, 850, 2400, 3300),
+    "er": (490, 1350, 1690, 3300),  # r-coloured: F3 pulled down near F2
 }
+VOWEL_TILT = (0.9, 0.5)  # real poles for the voice's slope, which the speech's own filters carry:
+                         # without them, morphing toward a vowel takes away the low end
 
 
 def timeline():
@@ -254,8 +256,8 @@ def decode(kq, pieces, places, signs, ga_table, gc_table):
     return exc, y
 
 
-def vowel_k(formants, bandwidths=(80, 100, 140, 200, 250)):
-    poles = []
+def vowel_k(formants, bandwidths=(80, 100, 140, 200)):
+    poles = list(VOWEL_TILT)
     for f, bw in zip(formants, bandwidths):
         r = math.exp(-math.pi * bw / RATE)
         poles += [r * np.exp(2j * np.pi * f / RATE), r * np.exp(-2j * np.pi * f / RATE)]

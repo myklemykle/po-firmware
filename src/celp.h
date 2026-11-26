@@ -45,9 +45,12 @@
 #define CELP_WARM_BACK 6 /* and before each backwards piece: fewer, as there's one every piece */
 #define CELP_BACK_LIFT 6144 /* Q12: what a backwards piece's shorter warm-up leaves its level short by */
 #define CELP_REV_WARM CELP_SUB /* samples of the piece before, to settle the filter for a backwards piece */
-#define CELP_REV_STAGES 14 /* a backwards piece's first steps, for making the next one's excitation and
-                              plan (CELP_WARM_BACK + 2 of them, and a few to wait for a warp); its
+#define CELP_REV_STAGES 18 /* a backwards piece's first steps, for making the next one's excitation, a
+                              piece every other step (an audio block is about 11 steps: one after another
+                              they'd pile into one), and its plan (and a few to wait for a warp); its
                               samples come in the rest, each written after the one it replaces is read */
+#define CELP_PLAN_LATE 24 /* forwards, the step after which the next piece's filter is worked out in
+                             the audio if celp_prepare hasn't (backwards, CELP_REV_STAGES - 4) */
 #define CELP_HIST CELP_LAG_MAX
 #define CELP_PF_NUM 6 /* the postfilter's taps: A(z/0.55)'s, and A(z/0.7)'s */
 #define CELP_PF_DEN 8
@@ -126,7 +129,7 @@ typedef struct {
   celp_fx_t fx;
   /* Forward, the next piece's filter worked out during this one: for want (or -1), into next_k
    * with its flatnesses, once next is want. */
-  int32_t want, next;
+  int32_t want, next; uint8_t gen; /* gen: counts advances, for celp_prepare */
   int16_t next_k[CELP_ORDER];
   uint32_t next_flat, next_real;
   /* Holding the filter: for how many more pieces, and its flatness, for its loudness */
@@ -518,6 +521,37 @@ static void celp_plan(celp_voice_t *v, const celp_frame_t *frames, uint32_t fram
   celp_plan_levels(v, frames, idx, fx, p, flat, real);
 }
 
+/* The next piece's filter (celp_plan_k, the dear part, with a formant move), worked out away from
+ * the audio: from something running below it, between blocks. If the voice has moved on
+ * meanwhile, it's dropped; if it isn't ready in time, the audio works it out itself. */
+static void celp_prepare(celp_voice_t *v)
+{
+  __disable_irq();
+  int32_t want = v->want;
+  uint8_t gen = v->gen;
+  celp_fx_t fx = v->fx;
+  const celp_frame_t *frames = v->frames;
+  uint32_t frame_count = v->frame_count;
+  __enable_irq();
+  if (want < 0 || v->next == want || fx.filter == CELP_FILTER_FREEZE) {
+    return;
+  }
+  int16_t k[CELP_ORDER];
+  uint32_t flat, real;
+  celp_plan_k(v, frames, frame_count, want, &fx, k, &flat, &real);
+  __disable_irq();
+  if (v->gen == gen && v->want == want) {
+    for (int i = 0; i < CELP_ORDER; i++) {
+      v->next_k[i] = k[i];
+    }
+    v->next_flat = flat;
+    v->next_real = real;
+    v->next = want;
+    v->want = -1;
+  }
+  __enable_irq();
+}
+
 /* Moving the formants costs a lot (celp_warp), so a block allows only so many, which the caller
  * sets as each block starts; a piece that's due one waits a step or two for it. 255: no limit. */
 static uint8_t celp_warps_left = 255;
@@ -623,6 +657,7 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
   }
   v->e_in = v->e_out = 0;
   v->at = 0;
+  v->gen++;
   v->frames = frames;
   v->frame_count = frame_count;
   v->fx = *fx;
@@ -671,6 +706,9 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
   v->backwards = 1;
   v->rev_piece = -1;
   v->want = v->next = -1;
+  if (after >= 0 && fx->filter != CELP_FILTER_FREEZE) {
+    v->want = after; /* for celp_prepare */
+  }
   if (after >= 0) {
     celp_ahead_plan(v, after, after, CELP_WARM_BACK);
     v->rev_piece = after;
@@ -736,8 +774,8 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
     int32_t e = v->rev[v->at];
     if (v->ahead >= 0 && (v->at & 3) == 1) { /* the next pieces' excitation, a step in four */
       celp_ahead_step(v);
-    } else if (v->want >= 0 && v->at >= 2 && celp_may_warp(v, v->at == CELP_SUB - 1)) {
-      /* and the next one's filter, with the effects as they are now */
+    } else if (v->want >= 0 && v->at >= CELP_PLAN_LATE && celp_may_warp(v, v->at == CELP_SUB - 1)) {
+      /* and the next one's filter, with the effects as they are now, if celp_prepare hasn't */
       celp_plan_k(v, v->frames, v->frame_count, v->want, &v->fx, v->next_k, &v->next_flat, &v->next_real);
       v->next = v->want;
       v->want = -1;
@@ -749,10 +787,19 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
   } else {
     x = v->rev_ready ? v->rev[v->rev_up ? v->at : CELP_SUB - 1 - v->at] : 0;
     if (v->rev_piece >= 0 && v->ahead >= 0) { /* make the next piece, behind the reading: its
-                                                  excitation a piece a step, then its filter, */
-      celp_ahead_step(v);
+                                                  excitation a piece every other step, then its filter, */
+      if (!(v->at & 1)) {
+        celp_ahead_step(v);
+      }
     } else if (v->rev_piece >= 0 && !v->rev_planned) {
-      if (celp_may_warp(v, v->at >= CELP_REV_STAGES - 1)) { /* or wait a step for it */
+      if (v->next == v->rev_piece) { /* celp_prepare's */
+        celp_k_to_a(v->next_k, v->now.a);
+        celp_plan_levels(v, v->frames, v->rev_piece, &v->fx, &v->now, v->next_flat, v->next_real);
+        v->now.scale = (int32_t)(((int64_t)v->now.scale * CELP_BACK_LIFT) >> 12);
+        v->rev_planned = 1;
+        v->next = -1;
+      } else if (v->at >= CELP_REV_STAGES - 4 && celp_may_warp(v, v->at >= CELP_REV_STAGES - 1)) {
+        v->want = -1; /* or wait a step for a warp */
         celp_plan(v, v->frames, v->frame_count, v->rev_piece, &v->fx, &v->now);
         v->now.scale = (int32_t)(((int64_t)v->now.scale * CELP_BACK_LIFT) >> 12);
         v->rev_planned = 1;

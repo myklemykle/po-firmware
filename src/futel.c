@@ -251,6 +251,7 @@ typedef struct {
   int32_t piece_lo, piece_hi;
   int32_t piece_pos;
   int32_t speed;
+  int32_t next_piece; /* B, forwards: the piece the last one said comes next, whose filter's ready */
   int8_t formant;     /* B: the right knob, -127 to 127 */
   int8_t started;     /* B: its first piece is under way */
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
@@ -442,7 +443,15 @@ static void animate_voice(voice_t *v, int snap)
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
     /* The left knob is speed, the right the formants: neither moves the voice's pitch. */
-    v->speed = knob_speed(smoothed(*filter));
+    /* A little way either side of where speed turns round, it stays the way it's going: a glide
+     * that wanders across it would otherwise start the decoder over, each way, every time. */
+    int speed_knob = smoothed(*filter);
+    if (!snap && v->speed >= 0 && speed_knob <= -33 && speed_knob >= -36) {
+      speed_knob = -32;
+    } else if (!snap && v->speed < 0 && speed_knob >= -32 && speed_knob <= -29) {
+      speed_knob = -33;
+    }
+    v->speed = knob_speed(speed_knob);
     v->formant = (int8_t)smoothed(*pitch);
   } else {
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
@@ -566,6 +575,14 @@ volatile struct {
   uint32_t cycles[6], samples[2], synth_steps;
 } render_profile;
 static volatile uint32_t load_shed; /* for a debugger: voices faded out to keep within LOAD_BUDGET */
+/* For a debugger: the slowest block since zeroed, and what each voice was doing in it. */
+volatile struct {
+  uint32_t total, before, after; /* all of it; animating; the bus and mixing */
+  uint32_t cycles[VOICES];
+  int32_t speed[VOICES];
+  int8_t formant[VOICES], instrument[VOICES], at[VOICES], effect;
+  uint32_t warps_left;
+} worst_block;
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
  * depends on its speed and formants. 0 once it's fading out. */
@@ -648,6 +665,13 @@ static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps,
     if (c->at == CELP_SUB) {
       if (v->started) {
         v->piece_pos += v->speed;
+        /* Forwards, the piece said last time, whose filter was worked out ahead (a speed that's
+         * changing meanwhile lands a piece later): kept within it */
+        int32_t said = v->next_piece;
+        if (said >= 0 && v->speed >= 0) {
+          int32_t lo = said << 16, hi = lo + 0xffff;
+          v->piece_pos = v->piece_pos < lo ? lo : (v->piece_pos > hi ? hi : v->piece_pos);
+        }
       }
       v->started = 1;
       int32_t piece = v->piece_pos >> 16, speed = v->speed;
@@ -667,6 +691,7 @@ static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps,
       if (((uint64_t)pieces_left * CELP_SUB << 16) <= (uint64_t)(fade_steps + CELP_SUB) * speed_abs) {
         left = 0;
       }
+      v->next_piece = speed >= 0 ? next : -1;
       uint32_t t = DWT->CYCCNT;
       celp_advance(c, celp_frames, CELP_FRAMES, piece, next, speed < 0, &fx);
       render_profile.cycles[4] += DWT->CYCCNT - t;
@@ -726,6 +751,7 @@ void audio_render_block(int16_t *out, int n)
   shed_load(-1); /* the knobs can take a voice somewhere dearer */
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
+  uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
     for (int k = 0; k < n; k++) {
       part[inst][k] = 0;
@@ -738,13 +764,14 @@ void audio_render_block(int16_t *out, int n)
     }
     render_tone(v, part[INSTRUMENT_TONES], n);
     uint32_t t2 = DWT->CYCCNT;
+    voice_cycles[i] = t2 - t1;
     render_profile.cycles[1] += t2 - t1;
     render_profile.samples[1] += n;
     t1 = t2;
   }
   static celp_up_t bus_up;
   static celp_comb_t ring;
-  int32_t bus[BUS_MAX], side_a[BUS_MAX];
+  static int32_t bus[BUS_MAX], side_a[BUS_MAX]; /* static: off the stack, which is short */
   uint32_t bus_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
   static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
   if (!outputs_per_step) {
@@ -774,7 +801,9 @@ void audio_render_block(int16_t *out, int n)
     if (v->instrument != INSTRUMENT_DRUMS || (v->samples_left == 0 && v->amp <= 0)) {
       continue;
     }
+    uint32_t t_in = DWT->CYCCNT;
     render_celp(v, bus, effect == CELP_FX_SIDE_A ? side_a : 0, steps, outputs_per_step, effect);
+    voice_cycles[i] = DWT->CYCCNT - t_in;
     if (v->started && (newest == 0 || (int32_t)(v->started_at - newest) > 0)) {
       newest = v->started_at;
       ring_lag = v->celp.now.lag; /* the ring follows the newest voice's pitch */
@@ -820,7 +849,38 @@ void audio_render_block(int16_t *out, int n)
   }
   peak[0] = level_peak[0];
   peak[1] = level_peak[1];
-  render_profile.cycles[3] += DWT->CYCCNT - t1;
+  uint32_t t4 = DWT->CYCCNT;
+  render_profile.cycles[3] += t4 - t1;
+  NVIC_SetPendingIRQ(AES_IRQn); /* B's next filters, once this is done */
+  if (t4 - t0 > worst_block.total) {
+    uint32_t in_voices = 0;
+    worst_block.total = t4 - t0;
+    worst_block.before = t_voices - t0;
+    for (int i = 0; i < VOICES; i++) {
+      voice_t *v = &voices[i];
+      worst_block.cycles[i] = voice_cycles[i];
+      in_voices += voice_cycles[i];
+      worst_block.speed[i] = v->samples_left > 0 || v->amp > 0 ? v->speed : 0;
+      worst_block.formant[i] = v->formant;
+      worst_block.instrument[i] = v->samples_left > 0 || v->amp > 0 ? (int8_t)v->instrument : -1;
+      worst_block.at[i] = (int8_t)v->celp.at;
+    }
+    worst_block.after = t4 - t_voices - in_voices;
+    worst_block.effect = (int8_t)effect;
+    worst_block.warps_left = celp_warps_left;
+  }
+}
+
+/* Background work for B's decoders, below the audio and the sequencer: the AES interrupt, which
+ * nothing else uses, pended at the end of each block. */
+void AES_IRQHandler(void)
+{
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument == INSTRUMENT_DRUMS && !v->preparing && (v->samples_left > 0 || v->amp > 0)) {
+      celp_prepare(&v->celp);
+    }
+  }
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
@@ -876,8 +936,15 @@ static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, 
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
     v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
     if (v->speed >= 0) { /* (backwards, the first piece is quiet while the next is made) */
+      celp_voice_t *c = &v->celp; /* and its first filter, which celp_advance then finds ready */
+      c->frames = celp_frames;
+      c->frame_count = CELP_FRAMES;
+      c->fx.formant = v->formant;
+      celp_effect(fx_now(INSTRUMENT_DRUMS), celp_clock, &c->fx);
+      c->want = v->piece_pos >> 16;
       __enable_irq();
-      celp_excite_to(&v->celp, celp_frames, v->piece_pos >> 16, CELP_WARM);
+      celp_excite_to(c, celp_frames, v->piece_pos >> 16, CELP_WARM);
+      celp_prepare(c);
       __disable_irq();
     }
   }
@@ -2445,6 +2512,8 @@ int main(void)
 #endif
   clock_init_from_build();
   led_scan_start();
+  NVIC_SetPriority(AES_IRQn, APP_IRQ_PRIORITY + 1); /* AES_IRQHandler: below everything but this */
+  NVIC_EnableIRQ(AES_IRQn);
 
   for (;;) {
     uint32_t keys = keys_read();
@@ -2717,6 +2786,34 @@ int main(void)
       }
       futel_mailbox = 0x1CUL << 24 | (uint32_t)cleared;
       save_wanted = 1;
+    }
+    /*   0xC2 << 24 | sides << 16 | pattern << 8 | seconds   play (sides: bit 0 A, bit 1 B) from
+     *                                                       pattern (1-16; 0, as chained) and stop */
+    static uint32_t test_until, test_chain[STORE_LAYERS], test_length[STORE_LAYERS];
+    if ((futel_mailbox >> 24) == 0xC2 && !playing) {
+      uint32_t m = futel_mailbox;
+      int pattern = (int)(m >> 8 & 0xff);
+      for (int inst = 0; inst < STORE_LAYERS; inst++) {
+        test_chain[inst] = sides[inst].chain[0];
+        test_length[inst] = sides[inst].chain_length;
+        if (pattern >= 1 && pattern <= PATTERNS) {
+          sides[inst].chain[0] = (uint8_t)(pattern - 1);
+          sides[inst].chain_length = 1;
+        }
+      }
+      test_until = sample_clock + (m & 0xff) * SAMPLE_RATE;
+      futel_mailbox = 0x2CUL << 24;
+      start((int)(m >> 16 & 3));
+    }
+    if ((futel_mailbox >> 24) == 0x2C && (int32_t)(sample_clock - test_until) >= 0) {
+      stop_all();
+      cut_voices(INSTRUMENT_TONES);
+      cut_voices(INSTRUMENT_DRUMS);
+      for (int inst = 0; inst < STORE_LAYERS; inst++) {
+        sides[inst].chain[0] = (uint8_t)test_chain[inst];
+        sides[inst].chain_length = (uint8_t)test_length[inst];
+      }
+      futel_mailbox = 0x2DUL << 24; /* done */
     }
     if (save_wanted && !playing && all_silent() && !talk.active) { /* saving stalls audio */
       save_wanted = 0;

@@ -17,7 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* celp.h's celp_prepare runs below the audio on the PO; here, nothing interrupts. */
+static inline void __disable_irq(void) {}
+static inline void __enable_irq(void) {}
 #include "celp_kit.h"
+
+static int prepare_every; /* CELP_PREPARE=n: celp_prepare every n samples, as the PO would */
 
 /* futel's left knob on B: 0 is as recorded; right of it faster, to 16x; left of it slower to a
  * quarter, then backwards from a quarter to 16x. Pieces a piece, Q16. */
@@ -91,6 +96,9 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
     ext_energy += (uint32_t)(ea * ea) / 32 - ext_energy / 32;
     celp_ext_rms = celp_isqrt(ext_energy) << 4;
     int32_t x = celp_sample(&v, (int32_t)fx.saw_step, ext);
+    if (prepare_every && t % prepare_every == 0) {
+      celp_prepare(&v);
+    }
     if (effect == CELP_FX_RING) {
       x = celp_comb(&comb, x, v.now.lag);
     }
@@ -117,6 +125,7 @@ int main(int argc, char **argv)
     return 1;
   }
   const char *what = argc > 2 ? argv[2] : "all";
+  prepare_every = getenv("CELP_PREPARE") ? atoi(getenv("CELP_PREPARE")) : 0;
   int value = argc > 3 ? atoi(argv[3]) : 0;
   int32_t clips = (int32_t)(celp_clip_from[0] / CELP_SUB);
   long clip_samples = (long)(CELP_PIECES - clips) * CELP_SUB;

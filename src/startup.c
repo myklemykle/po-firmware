@@ -66,6 +66,7 @@ static void fault_handler(void)
 void DMA_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
 void TIMER1_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
 void RTC_IRQHandler(void) __attribute__((weak, alias("fault_handler")));
+void AES_IRQHandler(void) __attribute__((weak, alias("fault_handler"))); /* futel: background work */
 void PendSV_Handler(void) __attribute__((weak, alias("fault_handler")));
 
 __attribute__((section(".vectors"), used))
@@ -86,4 +87,5 @@ static void (*const vectors[16 + EXT_IRQ_COUNT])(void) = {
   [16 + TIMER1_IRQn] = TIMER1_IRQHandler,
   [16 + DMA_IRQn] = DMA_IRQHandler,
   [16 + RTC_IRQn] = RTC_IRQHandler,
+  [16 + AES_IRQn] = AES_IRQHandler,
 };

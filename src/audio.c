@@ -475,7 +475,7 @@ void PendSV_Handler(void)
 
   if (into) {
     uint32_t start = DWT->CYCCNT, wait = start - render_wanted_at;
-    int16_t mono[BLOCK];
+    static int16_t mono[BLOCK]; /* static: off the stack, and PendSV never interrupts itself */
     audio_render_block(mono, BLOCK);
     for (int i = 0; i < BLOCK; i++) { /* the same sample goes to both channels */
       into[2 * i] = mono[i];
