@@ -89,6 +89,9 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
       pos = ((int64_t)idx << 16) | (pos & 0xffff);
       after = lo + (int32_t)((((pos + speed) >> 16) - lo) % span + span) % span;
       celp_effect(effect, (uint32_t)t, &fx);
+#ifdef CELP_EXC_HOOK
+      hook_idx = idx;
+#endif
       celp_advance(&v, celp_frames, CELP_FRAMES, idx, after, speed < 0, &fx);
     }
     int32_t ext = (int32_t)(8000 * sin(2 * M_PI * 440 * t / CELP_RATE)); /* side A, for effect 14 */
@@ -114,6 +117,13 @@ static int fixed(long t)
   return fixed_value;
 }
 
+/* pattern 11's recorded move on sound 9 at 120bpm: as recorded for two steps, then toward -57
+ * over the third */
+static int ramp(long t)
+{
+  return t < 2000 ? 0 : (t < 3000 ? (int)(-57 * (t - 2000) / 1000) : -57);
+}
+
 static int sweep(long t)
 {
   return -127 + (int)(254 * t / (30L * CELP_RATE));
@@ -126,6 +136,9 @@ int main(int argc, char **argv)
     return 1;
   }
   const char *what = argc > 2 ? argv[2] : "all";
+#ifdef CELP_EXC_HOOK
+  if (getenv("NOISE")) sscanf(getenv("NOISE"), "%d-%d", &hook_lo, &hook_hi);
+#endif
   prepare_every = getenv("CELP_PREPARE") ? atoi(getenv("CELP_PREPARE")) : 0;
   int value = argc > 3 ? atoi(argv[3]) : 0;
   int32_t clips = (int32_t)(celp_clip_from[0] / CELP_SUB);
@@ -157,7 +170,7 @@ int main(int argc, char **argv)
   } else if (!strcmp(what, "region")) { /* region LO HI [effect]: those 8kHz samples of the timeline, twice */
     fixed_value = 0;
     int32_t lo = atoi(argv[3]) / CELP_SUB, hi = atoi(argv[4]) / CELP_SUB;
-    play(lo, hi, 2L * (hi - lo) * CELP_SUB, fixed, 0, argc > 5 ? atoi(argv[5]) : 0);
+    play(lo, hi, 2L * (hi - lo) * CELP_SUB, getenv("RAMP") ? ramp : fixed, 0, argc > 5 ? atoi(argv[5]) : 0);
   } else if (!strcmp(what, "sweep")) {
     play(clips, CELP_PIECES, 30L * CELP_RATE, sweep, 0, 0);
   } else {

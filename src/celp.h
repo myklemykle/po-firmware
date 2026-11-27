@@ -822,6 +822,9 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
   v->saw += (uint32_t)saw_step;
   if (!v->backwards) {
     int32_t e = v->rev[v->at];
+#ifdef CELP_EXC_HOOK
+    e = CELP_EXC_HOOK(v, e);
+#endif
     if (v->ahead >= 0 && (v->at & 3) == 1) { /* the next pieces' excitation, a step in four */
       celp_ahead_step(v);
     } else if (v->want >= 0 && v->at >= CELP_PLAN_LATE && celp_may_warp(v, v->at == CELP_SUB - 1)) {
