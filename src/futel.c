@@ -255,6 +255,7 @@ typedef struct {
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
   int8_t follows;     /* A, under effect 13 on B: started by a B note, and sounding while B does */
   int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
+  int32_t glide[2];   /* A: its low and high tones' way to a scale's notes, Q16 semitones */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -736,6 +737,92 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
   v->high_phase = high;
 }
 
+/* Effects on A quantize its tones: 1-12 to the major scales, 9 C major and on round the circle of
+ * fifths (9-12 C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F). Each tone glides to the nearest note of
+ * the scale that no older tone has (so the low and high of a pair, and chords, land on separate
+ * notes), and glides back when the effect lets go. B's talkboxes play the scale last chosen. */
+static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9 }; /* by effect */
+#define MAJOR_SCALE 0xab5 /* by semitone above the root: 0 2 4 5 7 9 11 */
+#define GLIDE_SHIFT 5 /* a block (1.4ms) goes 1/32 of the way: about 45ms to most of it */
+/* The DTMF pairs' pitches, low then high, in Q16 MIDI notes (69 is A440) */
+static const int32_t dtmf_low_note[4] = { 5043904, 5156914, 5271729, 5384457 };
+static const int32_t dtmf_high_note[4] = { 5668790, 5782119, 5895955, 6009874 };
+#define C3_SAW_STEP 70229587U /* C3 at celp.h's 8kHz, Q32 cycles a sample */
+
+/* 2^x for x in Q16 octaves, Q16, finer than exp2_q16: between pitch_ratio's entries */
+static uint32_t exp2_fine(int32_t x)
+{
+  int32_t whole = x >> 16;
+  uint32_t at = ((uint32_t)x & 0xffff) * 127;
+  uint32_t i = at >> 16, f = at & 0xffff;
+  uint32_t a = pitch_ratio[127 + i], b = pitch_ratio[128 + i];
+  uint32_t r = a + (uint32_t)(((uint64_t)(b - a) * f) >> 16);
+  return whole >= 0 ? r << whole : r >> -whole;
+}
+
+static uint32_t semitones_ratio(int32_t q16)
+{
+  return exp2_fine((int32_t)(((int64_t)q16 + (q16 < 0 ? -6 : 6)) / 12));
+}
+
+static void quantize_tones(void)
+{
+  int effect = fx_now(INSTRUMENT_TONES);
+  int root = effect >= 1 && effect <= 12 ? effect_root[effect] : -1;
+  static int scale_root = 0; /* B's talkboxes: C major until A picks another */
+  if (root >= 0 && root != scale_root) {
+    scale_root = root;
+    for (int d = 0, k = 0; k < 8; d++) {
+      if ((MAJOR_SCALE >> (d % 12)) & 1 || d == 12) {
+        celp_scale_step[k++] = (uint32_t)(((uint64_t)C3_SAW_STEP * semitones_ratio((root + d) << 16)) >> 16);
+      }
+    }
+  }
+  /* oldest first, so a note keeps its place as others come */
+  int order[VOICES], count = 0;
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument != INSTRUMENT_TONES || (v->samples_left == 0 && v->amp <= 0)) {
+      continue;
+    }
+    int j = count++;
+    for (; j > 0 && (int32_t)(voices[order[j - 1]].started_at - v->started_at) > 0; j--) {
+      order[j] = order[j - 1];
+    }
+    order[j] = i;
+  }
+  uint32_t taken[4] = { 0 }; /* MIDI notes */
+  for (int o = 0; o < count; o++) {
+    voice_t *v = &voices[order[o]];
+    /* the pitch knob's bend (its smoothed value, 256 a step of 127 to the octave), Q16 semitones */
+    int32_t bend = (int32_t)(((int64_t)v->smooth[PARAM_PITCH] * 12 * 256) / 127);
+    for (int t = 0; t < 2; t++) {
+      int32_t want = 0;
+      if (root >= 0) {
+        int32_t note = (t ? dtmf_high_note[v->sound % 4] : dtmf_low_note[v->sound / 4]) + bend;
+        int lo = note >> 16, hi = lo + 1, pick = -1;
+        for (int tries = 0; tries < 24 && pick < 0; tries++) { /* outward from the tone */
+          int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (n >= 0 && n < 128 && ((MAJOR_SCALE >> ((n - root + 12) % 12)) & 1) &&
+              !(taken[n >> 5] & (1U << (n & 31)))) {
+            pick = n;
+          }
+        }
+        if (pick >= 0) {
+          taken[pick >> 5] |= 1U << (pick & 31);
+          want = (pick << 16) - note;
+        }
+      }
+      int32_t d = want - v->glide[t];
+      v->glide[t] += (d >> GLIDE_SHIFT) + (d > 0) - (d < 0);
+      if (v->glide[t]) {
+        uint32_t *step = t ? &v->high_step : &v->low_step;
+        *step = (uint32_t)(((uint64_t)*step * semitones_ratio(v->glide[t])) >> 16);
+      }
+    }
+  }
+}
+
 /* A block of output, a voice at a time: per sample, everything around the voices cost more than
  * the voices did, a third of the CPU before playing anything. */
 void audio_render_block(int16_t *out, int n)
@@ -765,6 +852,7 @@ void audio_render_block(int16_t *out, int n)
       v->samples_left = 0;
     }
   }
+  quantize_tones();
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
   uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
@@ -954,6 +1042,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   } else {
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];
+    v->glide[0] = v->glide[1] = 0; /* starting where it would unquantized */
   }
   animate_voice(v, 1);
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
