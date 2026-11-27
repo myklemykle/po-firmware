@@ -31,7 +31,7 @@ SECTIONS
   .bss (NOLOAD) :
   {
     __bss_start = .;
-    *(.bss*)
+    *(SORT_BY_ALIGNMENT(.bss*)) /* the most aligned first (dma_blocks, 512), so none pads */
     *(COMMON)
     . = ALIGN(4);
     __bss_end = .;

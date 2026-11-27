@@ -20,13 +20,15 @@ int automation_save(void); /* 0 on success; stalls the CPU a few hundred ms, so 
 
 /* Value at a position, -127 to 127: 0 if nothing's recorded. Blends between points. Safe in
  * interrupts. fraction is 0-255 of the way to the next point. kind is a lane kind, above. */
-int automation_value(int pattern, int sound, int kind, int point, int fraction);
+/* Recorded values replace base, the sound's own; where nothing's recorded, base. */
+#define AUTO_UNSET (-128) /* a point never recorded */
+int automation_value(int pattern, int sound, int kind, int point, int fraction, int base);
 
 /* Record a point. Returns 0, or -1 if every lane is taken. */
 int automation_write(int pattern, int sound, int kind, int point, int value);
 
 /* Free one lane: a sound's recorded moves of one kind in one pattern. */
-void automation_clear_lane(int pattern, int sound, int kind);
+int automation_clear_lane(int pattern, int sound, int kind);
 
 /* Free a pattern's lanes for one instrument. */
 void automation_clear_pattern(int pattern, int instrument);

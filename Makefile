@@ -23,7 +23,7 @@ FW_VERSION := $(shell git describe --always --dirty --tags --abbrev=7)
 CFLAGS := -mcpu=cortex-m3 -mthumb -Os -g -Wall -Wextra -std=c11 -ffreestanding \
 	-ffunction-sections -fdata-sections -DEFM32LG890F128 -DMODEL_$(MODEL) \
 	-DFW_APP='"$(APP)"' -DFW_MODEL='"$(MODEL)"' -DFW_VERSION='"$(FW_VERSION)"' -DDATA_TOP_KB=$(DATA_TOP_KB) \
-	-Isrc -Ivendor/silabs -Ivendor/cmsis
+	-Isrc -Ivendor/silabs -Ivendor/cmsis $(EXTRA_CFLAGS)
 LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -L$(BUILD) -T efm32lg890f128.ld
 
 all: $(BUILD)/$(APP).bin

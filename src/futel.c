@@ -1,4 +1,4 @@
-/* A simple 16-step sequencer with two instruments: A plays DTMF tones, B plays drum samples.
+/* A simple 16-step sequencer with two instruments: A plays DTMF tones, B plays speech samples.
  * Each pattern has a layer of notes for each. The two sides are independent sequencers sharing
  * a tempo and a step clock: each has its own selected pattern and chain, and can start and stop
  * on its own. Most controls work on the current instrument's side.
@@ -22,10 +22,10 @@
  *   fx + number          play that effect on the current side while held, over its effects
  *                        track; fx + 16 plays none. In write mode or holding write, while
  *                        playing, it records onto each step it's held over, 16 clearing them.
- *                        Effects on B: 1 has each key say its number instead of its sample,
- *                        2 a phrase (17, 18, 19, 20, 30, 40, 50, "exactly", "dial 1",
- *                        "hang up", "try again", "party time"; keys 13-16 play as usual),
- *                        3 and 4 the same played backwards.
+ *                        Effects on B change the speech as it's made: 1-4 morph its vowels
+ *                        toward "ah", "ee", "er" and "oo", 5-12 are talkboxes on the notes of
+ *                        a scale (C major: 9-12 C D E F, 5-8 G A B C), 13 a talkbox playing
+ *                        side A, 14 whispers, and 15 freezes the vocal tract for 320ms at a time.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -44,23 +44,28 @@
  *   sound + pattern      switch instrument, between A and B, on letting go unless play was
  *                        pressed meanwhile
  *   sound + knobs, on B  trim the selected sound: left moves its start, right its end, anywhere
- *                        in its recording, shown in hundredths of a second. Slow turns move
- *                        finely and fast ones far. When a knob comes to rest the change plays:
+ *                        on the timeline of every recording and the talking clock's words, so
+ *                        a sound can be any window onto it. Shown in hundredths of a second
+ *                        into the sound's own recording, or elsewhere in tenths of a second
+ *                        along the whole timeline. Slow turns move finely and fast ones far. When a knob comes to rest the change plays:
  *                        the first moment from the start, or the last up to the end. Pressing a
  *                        number meanwhile selects and trims that sound instead. Trims are not
  *                        animated
  *   knobs, in write mode while playing
  *                        record the selected sound's parameters over the pattern. On A the left
  *                        knob sets note length, from 1/32 step to 8 steps, and the right bends
- *                        both tones up to an octave either way. On B the left is a filter, low-
- *                        pass left of center and high-pass right of it, and the right is speed,
- *                        up to an octave either way
+ *                        both tones up to an octave either way. On B, whose samples are CELP
+ *                        speech (celp.h), the left is speed: from the middle, faster to the
+ *                        right up to 16 times, and to the left slower down to a quarter, then
+ *                        backwards from a quarter up to 16 times. The right moves the formants
+ *                        down or up without the voice's pitch: a giant to a chipmunk
  *   knobs, holding write while playing
- *                        same, for every sound that's sounding
+ *                        same, for every sound that's sounding; once turned, a knob keeps
+ *                        recording where it rests until write is let go
  *   numbers + knobs, on B
- *                        while playing, change those sounds' filter and speed as they play, for
+ *                        while playing, change those sounds' speed and formants as they play, for
  *                        as long as the keys are held; with write held too, it records. While
- *                        stopped, set those sounds' own filter and speed, clearing the current
+ *                        stopped, set those sounds' own speed and formants, clearing the current
  *                        pattern's recorded moves of whichever the knob sets, so the setting
  *                        holds over the whole pattern. Recorded moves in other patterns go up
  *                        and down from it. These save when the keys are let go
@@ -78,7 +83,7 @@
  *   erasing and copying  take that instrument's recorded knob moves along
  *
  * Played sounds ring for as long as their key is held. A sound recorded live keeps that length.
- * On B, a drum always plays its whole region.
+ * On B, a sound always plays its whole region, at its speed.
  *
  * The VU meters show each instrument's level: A on the left, B on the right.
  *
@@ -93,8 +98,8 @@
 
 #include "audio.h"
 #include "automation.h"
-#include "drum_kit.h"
-#include "filter_table.h"
+#include "drum_kit.h" /* the timeline: where each sound starts and ends */
+#include "celp_kit.h"  /* and what plays along it */
 #include "fwinfo.h"
 #include "font_table.h"
 #include "patstore.h"
@@ -106,6 +111,7 @@
 #endif
 #include "sine_table.h"
 #include "time_voice.h"
+_Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h: run tools/celp_kit.py");
 
 #define STEPS STORE_STEPS
 #define PATTERNS STORE_PATTERNS
@@ -143,8 +149,6 @@
 #define PARAM_LENGTH 0 /* on A */
 #define PARAM_FILTER 0 /* on B */
 #define PARAM_PITCH 1
-#define FILTER_DAMP 22938 /* 0.7 in Q15: a Q of about 1.4, some resonance without ringing */
-enum { FILTER_OFF, FILTER_LOW, FILTER_HIGH };
 #define KIND(param, inst) ((param) + AUTO_PARAMS * (inst)) /* its automation lane kind */
 #define LENGTH_OCTAVES 4 /* length doubles every 127/4 of the knob, from 1/32 step to 8 steps */
 #define HELD_FOREVER 0xFFFFFFFFUL
@@ -176,9 +180,10 @@ enum { INSTRUMENT_TONES, INSTRUMENT_DRUMS };
 static volatile int instrument;
 #define HIFI_RATE (SAMPLE_RATE / 2) /* the kit's best rate, which trim speeds are tuned for */
 
-/* Where each drum plays from and to, in kit_data, in its own sounds' rate (kit_rate). */
+/* Where each drum plays from and to on the kit's timeline, in its own sounds' rate (kit_rate). */
 static uint32_t region_start[KIT_SOUNDS], region_end[KIT_SOUNDS];
 #define REGION_MIN(s) (kit_rate[s] / 100U) /* 10ms */
+#define TIMELINE_END ((uint32_t)CELP_PIECES * CELP_SUB) /* the kit and the talking clock's words */
 #define AUDITION_SAMPLES(s) (kit_rate[s] * 6U / 10U) /* 600ms */
 #define TRIM_ACCEL 16 /* knob counts per reading that double a trim's speed */
 #define AUDITION_REST_MS 150 /* a knob this still has stopped moving */
@@ -228,168 +233,6 @@ volatile struct {
   uint32_t starts, pulse_steps, timer_steps, early_pulses, short_pulses;
 } sync_stats;
 
-/* Playing an ADPCM clip from time_voice.h at any speed: decoding runs forward as the position
- * passes samples, keeping the two either side of it to blend between.
- *
- * Backwards, the clip is read in segments of SEGMENT samples (plus the next one, to blend with),
- * from the end. While one segment plays from its buffer, the one before it is decoded into the
- * other from the restart point before it, keeping pace so as to be done halfway through: all at
- * once would take long enough to make audio_render late. A clip starts warming up: silent,
- * holding its place, until its first two segments are decoded, a sample a call (up to 5ms). */
-#define SEGMENT (TV_MARK_EVERY / 2)
-#define FILL_WORK (2 * SEGMENT + 1) /* the most decoding a segment takes, from its restart point */
-typedef int16_t adpcm_segment_t[2][SEGMENT + 1];
-typedef struct {
-  const uint8_t *data;
-  uint32_t length, decoded; /* in source samples */
-  int32_t predictor, index, before, after;
-  /* Backwards only: */
-  int16_t (*segment)[SEGMENT + 1];
-  int playing;             /* which buffer has segment number shown */
-  int warming;             /* still decoding the first two segments: play silence, don't move */
-  int shown, filling;      /* segment numbers, filling -1 when there's none to decode */
-  uint32_t filled;         /* samples of filling decoded so far */
-  uint32_t fill_from;      /* where decoding filling started */
-  uint16_t marks;          /* the clip's first restart point */
-} adpcm_t;
-
-static int32_t adpcm_decode(adpcm_t *a)
-{
-  uint8_t byte = a->data[a->decoded >> 1];
-  int code = a->decoded & 1 ? byte >> 4 : byte & 15;
-  int32_t step = tv_step[a->index], delta = step >> 3;
-
-  a->decoded++;
-  if (code & 4) {
-    delta += step;
-  }
-  if (code & 2) {
-    delta += step >> 1;
-  }
-  if (code & 1) {
-    delta += step >> 2;
-  }
-  a->predictor += code & 8 ? -delta : delta;
-  a->predictor = a->predictor > 32767 ? 32767 : (a->predictor < -32768 ? -32768 : a->predictor);
-  a->index += tv_index[code & 7];
-  a->index = a->index > 88 ? 88 : (a->index < 0 ? 0 : a->index);
-  return a->predictor;
-}
-
-static void adpcm_start(adpcm_t *a, int clip)
-{
-  a->data = tv_data + tv_clip[clip].offset;
-  a->length = tv_clip[clip].samples;
-  a->decoded = 0;
-  a->predictor = a->index = 0;
-  a->segment = 0;
-  a->warming = 0;
-  a->before = adpcm_decode(a);
-  a->after = adpcm_decode(a);
-}
-
-/* Start decoding segment n into the buffer not playing. */
-static void adpcm_fill_start(adpcm_t *a, int n)
-{
-  int mark = n * SEGMENT / TV_MARK_EVERY;
-  a->filling = n;
-  a->filled = 0;
-  a->decoded = a->fill_from = (uint32_t)mark * TV_MARK_EVERY;
-  a->predictor = tv_mark_predictor[a->marks + mark];
-  a->index = tv_mark_index[a->marks + mark];
-}
-
-/* Decode up to count more samples of the filling segment. Returns 1 when it's done. */
-static int adpcm_fill(adpcm_t *a, int count)
-{
-  uint32_t from = (uint32_t)a->filling * SEGMENT;
-  while (a->filled < SEGMENT + 1 && a->decoded < a->length) {
-    if (count-- <= 0) {
-      return 0;
-    }
-    uint32_t i = a->decoded;
-    int32_t v = adpcm_decode(a);
-    if (i >= from) { /* the samples before it only bring the decoder up to it */
-      a->segment[!a->playing][a->filled++] = (int16_t)v;
-    }
-  }
-  return 1;
-}
-
-/* Make segment n the one playing, and start on the one before it. */
-static void adpcm_show(adpcm_t *a, int n)
-{
-  if (a->filling != n) {
-    adpcm_fill_start(a, n);
-  }
-  adpcm_fill(a, FILL_WORK); /* normally done already */
-  a->playing = !a->playing;
-  a->shown = n;
-  if (n > 0) {
-    adpcm_fill_start(a, n - 1);
-  } else {
-    a->filling = -1;
-  }
-}
-
-/* Play a clip with restart points backwards, from segment buffers. */
-static void adpcm_start_backwards(adpcm_t *a, int clip, adpcm_segment_t segment)
-{
-  a->data = tv_data + tv_clip[clip].offset;
-  a->length = tv_clip[clip].samples;
-  a->marks = tv_clip[clip].marks;
-  a->segment = segment;
-  a->shown = -1;
-  a->warming = 1;
-  adpcm_fill_start(a, (int)(a->length - 2) / SEGMENT); /* the segment with the last sample's blend */
-}
-
-/* The sample at pos, Q16 source samples from the start, which only moves forward; backwards,
- * from the end. */
-static int32_t adpcm_at(adpcm_t *a, uint32_t pos)
-{
-  uint32_t at = pos >> 16;
-  if (a->segment) {
-    /* source sample i blends toward i - 1; segment n holds n * SEGMENT up to a sample past it */
-    if (a->warming) {
-      if (adpcm_fill(a, 1)) {
-        if (a->shown < 0) { /* the first is done: show it and start on the one before */
-          int n = a->filling;
-          a->playing = !a->playing;
-          a->shown = n;
-          a->filling = -1;
-          if (n > 0) {
-            adpcm_fill_start(a, n - 1);
-          }
-          a->warming = n > 0;
-        } else {
-          a->warming = 0; /* the one before is done too */
-        }
-      }
-      return 0;
-    }
-    uint32_t i = at < a->length ? a->length - 1 - at : 0;
-    int n = i ? (int)((i - 1) / SEGMENT) : 0;
-    if (n != a->shown) {
-      adpcm_show(a, n);
-    } else if (a->filling >= 0) {
-      /* the part of this segment played so far, twice over, of the work, and a little ahead */
-      uint32_t played = (uint32_t)(n + 1) * SEGMENT - i;
-      int target = (int)(FILL_WORK * 2 * played / SEGMENT) + 2;
-      adpcm_fill(a, target - (int)(a->decoded - a->fill_from));
-    }
-    const int16_t *seg = a->segment[a->playing];
-    uint32_t k = i - (uint32_t)n * SEGMENT;
-    int32_t here = seg[k], next = k ? seg[k - 1] : here;
-    return here + (((next - here) * (int32_t)((pos >> 8) & 0xff)) >> 8);
-  }
-  while (a->decoded < at + 2 && a->decoded < a->length) {
-    a->before = a->after;
-    a->after = adpcm_decode(a);
-  }
-  return a->before + (((a->after - a->before) * (int32_t)((pos >> 8) & 0xff)) >> 8);
-}
-
 typedef struct {
   uint32_t low_phase, high_phase, low_step, high_step;
   uint32_t low_base, high_base;
@@ -401,13 +244,18 @@ typedef struct {
   uint32_t started_at; /* sample_clock */
   int instrument;
   int plain; /* an audition: no recorded pitch */
-  const int8_t *sample; /* B: its drum, position in Q16 source samples */
-  uint32_t sample_pos, sample_end, sample_step;
-  int spoken;      /* B, playing a number from time_voice.h instead of its drum */
-  adpcm_t speech;
-  adpcm_segment_t backwards; /* speech's segments, when it plays backwards */
-  int filter_mode;
-  int32_t filter_coef, filter_low, filter_band;
+  /* B: the pieces of the CELP timeline it plays, [piece_lo, piece_hi), where it's got to (Q16
+   * pieces), and how far it goes a piece (Q16, below 0 backwards) */
+  int32_t piece_lo, piece_hi;
+  int32_t piece_pos;
+  int32_t speed;
+  int32_t next_piece; /* B, forwards: the piece the last one said comes next, whose filter's ready */
+  int8_t formant;     /* B: the right knob, -127 to 127 */
+  int8_t started;     /* B: its first piece is under way */
+  int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
+  int8_t follows;     /* A, under effect 13 on B: started by a B note, and sounding while B does */
+  int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
+  celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
 
@@ -434,6 +282,12 @@ static void set_mix(int balance)
 /* Knob values played live onto sounds whose keys are held, overriding what's recorded. */
 static volatile int8_t live_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
 static volatile uint8_t live_on[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+
+/* A knob being recorded, as it is now, for the sounds it's recording onto: so they follow it at
+ * once, rather than through the recording, which blends toward points still ahead of the cursor
+ * that hold what was there before. */
+static volatile int8_t recording_value[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
+static volatile uint8_t recording_on[STORE_LAYERS][SOUNDS][AUTO_PARAMS];
 
 static uint8_t bar_heights[8];
 static volatile int32_t peak[STORE_LAYERS]; /* each instrument's level, decaying */
@@ -466,7 +320,8 @@ static struct {
   uint32_t beep_left;          /* output samples of beep still to play */
   uint32_t beep_phase[6], beep_step[6];
   int playing;                 /* a word is under way */
-  adpcm_t word_clip;
+  celp_voice_t word_clip;
+  celp_up_t up;                /* its 8kHz to the output rate */
   uint32_t pos;                /* where we are in the word, in Q16 source samples */
   uint32_t at;                 /* the time announced, in seconds since midnight */
 } talk;
@@ -476,10 +331,10 @@ static struct {
  * FX + 16 plays none. Recording (write mode or write held, while playing) writes it to each step
  * that passes, 16 clearing them. What each effect does depends on the instrument. */
 #define FX_OFF 16 /* the key that means no effect */
-#define FX_SPEAK 1 /* B: each key says its number instead of playing its sample */
-#define FX_PHRASE 2 /* B: each key says a phrase from tv_fx[1], where it has one */
-#define FX_SPEAK_BACKWARDS 3 /* B: as FX_SPEAK and FX_PHRASE, played backwards */
-#define FX_PHRASE_BACKWARDS 4
+/* On B they change the speech as it's made (celp.h's celp_effect): 1-4 morph the vowels 60% toward
+ * "ah", "ee", "er" and "oo", 5-12 are talkboxes (a sawtooth for the voice) on a scale's notes, 9-12
+ * the first four from low to high and 5-8 the rest up to the octave, 13 is a talkbox playing side
+ * A, 14 whispers (pink noise for the voice) and 15 holds the vocal tract for 320ms at a time. */
 static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
 static int live_fx_key = -1;
 
@@ -530,14 +385,40 @@ static int32_t param_target(const voice_t *v, int param, int point, int fraction
   if (live_on[v->instrument][v->sound][param]) {
     return live_value[v->instrument][v->sound][param] * 256;
   }
+  if (recording_on[v->instrument][v->sound][param]) { /* as the recording will play it */
+    int value = recording_value[v->instrument][v->sound][param]; /* replacing base, as it records */
+    return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
+  }
   /* Recorded moves belong to a place in the pattern, which a stopped side doesn't have: stopped,
    * a sound plays as set, as auditions do. */
   if (v->plain || !sides[v->instrument].playing) {
     return base * 256;
   }
   int kind = KIND(param, v->instrument);
-  int value = base + automation_value(sides[v->instrument].pattern, v->sound, kind, point, fraction);
+  int value = automation_value(v->pattern, v->sound, kind, point, fraction, base);
   return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
+}
+
+/* 2^x for x in Q16, Q16: pitch_ratio for the fraction of an octave, shifted for the rest. */
+static int32_t exp2_q16(int32_t x)
+{
+  int32_t whole = x >> 16;
+  int32_t r = (int32_t)pitch_ratio[127 + (((uint32_t)x & 0xffff) * 127 >> 16)];
+  return whole >= 0 ? r << whole : r >> -whole;
+}
+
+/* B's left knob, -127 to 127, as pieces a piece (Q16): 0 as recorded; right of it faster, up to
+ * 16 times; left of it slower down to a quarter, then backwards from a quarter up to 16 times,
+ * skipping the crawl through stopped. */
+static int32_t knob_speed(int value)
+{
+  if (value >= 0) {
+    return exp2_q16(value * 4 * 65536 / 127);
+  }
+  if (value >= -32) {
+    return exp2_q16(value * 4096);
+  }
+  return -exp2_q16(-2 * 65536 + (-value - 33) * 6 * 65536 / 94);
 }
 
 /* Back to -127 to 127, rounded so that smoothing settles on 0 rather than just below it. */
@@ -556,21 +437,20 @@ static void animate_voice(voice_t *v, int snap)
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
   uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->sample_step = ((v->spoken ? TALK_STEP : kit_step[v->sound]) * ratio) >> 16;
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
     *filter = snap ? target : *filter + ((target - *filter) >> SMOOTHING_SHIFT);
-    int value = smoothed(*filter);
-    if (value == 0) {
-      v->filter_mode = FILTER_OFF;
-      v->filter_low = v->filter_band = 0;
-    } else if (value < 0) {
-      v->filter_mode = FILTER_LOW;
-      v->filter_coef = lowpass_coef[-value];
-    } else {
-      v->filter_mode = FILTER_HIGH;
-      v->filter_coef = highpass_coef[value];
+    /* The left knob is speed, the right the formants: neither moves the voice's pitch. */
+    /* A little way either side of where speed turns round, it stays the way it's going: a glide
+     * that wanders across it would otherwise start the decoder over, each way, every time. */
+    int speed_knob = smoothed(*filter);
+    if (!snap && v->speed >= 0 && speed_knob <= -33 && speed_knob >= -36) {
+      speed_knob = -32;
+    } else if (!snap && v->speed < 0 && speed_knob >= -32 && speed_knob <= -29) {
+      speed_knob = -33;
     }
+    v->speed = knob_speed(speed_knob);
+    v->formant = (int8_t)smoothed(*pitch);
   } else {
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
     v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
@@ -625,7 +505,7 @@ static int length_percent(int value, int inst, int s)
 /* A word's length in output samples: as long as talk_render takes over it. */
 static uint32_t talk_samples(int word, uint32_t step)
 {
-  return ((((uint32_t)tv_clip[word].samples - 1) << 16) + step - 1) / step;
+  return ((((uint32_t)tv_samples[word] - 1) << 16) + step - 1) / step;
 }
 
 /* The talking clock's next output sample, from audio_render. */
@@ -656,14 +536,28 @@ static int32_t talk_render(void)
     }
     return sum / 24 * env / TALK_BEEP_FADE; /* six sines, at most a drum voice's level */
   }
+  int word = talk.word[talk.next];
   if (!talk.playing) {
-    adpcm_start(&talk.word_clip, talk.word[talk.next]);
+    celp_start(&talk.word_clip);
+    celp_up_t silent = { { 0, 0 }, { 0, 0, 0, 0 }, 0 };
+    talk.up = silent;
     talk.pos = 0;
     talk.playing = 1;
   }
-  int32_t out = adpcm_at(&talk.word_clip, talk.pos);
+  /* Slowed to fill the time, pieces repeat to stretch the words, and the voice stays put. */
+  static const celp_fx_t plain_fx;
+  talk.up.clock += TALK_STEP;
+  while (talk.up.clock >= 0x10000UL) {
+    talk.up.clock -= 0x10000UL;
+    if (talk.word_clip.at == CELP_SUB) {
+      int32_t piece = (int32_t)((celp_clip_from[word] + (talk.pos >> 16)) / CELP_SUB);
+      celp_advance(&talk.word_clip, celp_frames, CELP_FRAMES, piece, piece + 1, 0, &plain_fx);
+    }
+    celp_up_push(&talk.up, celp_sample(&talk.word_clip, 0, 0));
+  }
+  int32_t out = celp_up_at(&talk.up, talk.up.clock) * 8; /* Q12 to 16 bits */
   talk.pos += talk.step;
-  if ((talk.pos >> 16) + 1 >= talk.word_clip.length) {
+  if ((talk.pos >> 16) + 1 >= tv_samples[word]) {
     talk.playing = 0;
     talk.wait = talk.gap[talk.next];
     talk.next++;
@@ -671,64 +565,146 @@ static int32_t talk_render(void)
   return out >> TALK_SHIFT;
 }
 
-/* A drum's next n samples, added to acc. Its state lives in locals meanwhile, since acc could
- * otherwise alias it and force a reload every sample. */
-static void render_drum(voice_t *v, int32_t *acc, int n)
-{
-  uint32_t left = v->samples_left, pos = v->sample_pos, step = v->sample_step, end = v->sample_end;
-  int32_t amp = v->amp, low = v->filter_low, band = v->filter_band, coef = v->filter_coef;
-  int mode = v->filter_mode, spoken = v->spoken;
-  const int8_t *sample = v->sample;
-  adpcm_t *speech = &v->speech;
-  uint32_t fade_span = step * (VOICE_AMP / VOICE_FADE_PER_SAMPLE);
+/* For a debugger: CPU cycles spent rendering, by kind, since reset (or since zeroed), and how
+ * many voice-samples of each: 0 B's voices, 1 A's, 2 animating, 3 mixing (and the talking clock);
+ * then within B's, 4 the decoder moving on to its next piece (synth_steps of those) and 5 bringing
+ * B's bus up to the output rate. */
+volatile struct {
+  uint32_t cycles[6], samples[2], synth_steps;
+} render_profile;
+static volatile uint32_t load_shed; /* for a debugger: voices faded out to keep within LOAD_BUDGET */
+/* For a debugger: the slowest block since zeroed, and what each voice was doing in it. */
+volatile struct {
+  uint32_t total, before, after; /* all of it; animating; the bus and mixing */
+  uint32_t cycles[VOICES];
+  int32_t speed[VOICES];
+  int8_t formant[VOICES], instrument[VOICES], at[VOICES], effect;
+  uint32_t warps_left;
+} worst_block;
 
-  for (int k = 0; k < n; k++) {
-    if (left > 0) {
-      left--;
-      if (amp < VOICE_AMP) {
-        amp += VOICE_FADE_PER_SAMPLE;
+#define B_COMP_TARGET 16384 /* half full scale: B's peaks are brought toward it */
+#define B_COMP_BOOST (4096 * 2) /* Q12: at most 6dB up: more lifts an S after a gap nearly to
+                                    the vowels, buzzing */
+#define B_COMP_RELEASE 10    /* and falls 1/1024 a sample: about 130ms */
+
+/* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
+ * depends on its speed and formants. 0 once it's fading out. */
+#define LOAD_BUDGET 36000 /* of 65536: room left for the mixing, and pieces starting together */
+static int32_t voice_load(const voice_t *v)
+{
+  if (v->samples_left == 0) {
+    return 0;
+  }
+  if (v->instrument != INSTRUMENT_DRUMS) {
+    return 3200;
+  }
+  int32_t load;
+  if (v->speed < 0) {
+    load = 12800; /* each piece made from a little before it, and twice over for the filter */
+  } else { /* a piece's excitation for each piece passed, up to a fresh start's worth */
+    int32_t speed = v->speed < 0x10000 ? 0x10000 : (v->speed > 9 * 0x10000 ? 9 * 0x10000 : v->speed);
+    load = 5800 + ((speed * 500) >> 16);
+  }
+  return v->formant ? load + 2100 : load;
+}
+
+/* Over the budget, B's oldest voices fade out (all but keep, if that's one), so the rest play
+ * clean rather than everything breaking up. Called with the audio's interrupt level or masked. */
+static void shed_load(int keep)
+{
+  int32_t load = 0;
+  for (int i = 0; i < VOICES; i++) {
+    load += voice_load(&voices[i]);
+  }
+  while (load > LOAD_BUDGET) {
+    int oldest = -1;
+    for (int i = 0; i < VOICES; i++) {
+      voice_t *v = &voices[i];
+      if (i != keep && v->instrument == INSTRUMENT_DRUMS && v->samples_left > 0
+          && (oldest < 0 || (int32_t)(v->started_at - voices[oldest].started_at) < 0)) {
+        oldest = i;
       }
+    }
+    if (oldest < 0) {
+      return;
+    }
+    load -= voice_load(&voices[oldest]);
+    voices[oldest].samples_left = 0;
+    voices[oldest].held = 0;
+    load_shed++;
+  }
+}
+
+/* B's voices are made together at the decoder's 8kHz, into one bus that's then brought up to the
+ * output rate once: per voice, that's a decoder step every 6 output samples and no more. */
+#define BUS_MAX (AUDIO_BLOCK / 5 + 2)
+static uint32_t celp_clock; /* 8kHz steps since boot, for effects that move with time */
+
+/* A B voice's next steps at 8kHz, added to bus, its envelope moving on as it would over the same
+ * time at the output rate (outputs_per_step, Q16). At each piece's end the voice moves on by its
+ * speed, and stops on leaving its region, having faded out just before. ext is side A at 8kHz,
+ * for the talkbox that plays it. */
+static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps, uint32_t outputs_per_step,
+                        int effect)
+{
+  uint32_t left = v->samples_left;
+  int32_t amp = v->amp;
+  int32_t fade = (int32_t)((VOICE_FADE_PER_SAMPLE * outputs_per_step) >> 16);
+  uint32_t outputs = (outputs_per_step + 0x8000) >> 16, fade_steps = (uint32_t)(VOICE_AMP / fade);
+  celp_voice_t *c = &v->celp;
+  celp_fx_t fx;
+  fx.formant = v->formant;
+  celp_effect(effect, celp_clock, &fx);
+
+  for (int j = 0; j < steps; j++) {
+    if (left > 0) {
+      left = left > outputs ? left - outputs : 0;
+      amp = amp + fade < VOICE_AMP ? amp + fade : VOICE_AMP;
     } else if (amp > 0) {
-      amp -= VOICE_FADE_PER_SAMPLE;
+      amp = amp > fade ? amp - fade : 0;
     } else {
       break;
     }
-    uint32_t at = pos >> 16;
-    if (at + 1 >= end) {
-      left = 0;
-      amp = 0;
-      v->held = 0;
-      break;
+    if (c->at == CELP_SUB) {
+      if (v->started) {
+        v->piece_pos += v->speed;
+        /* Forwards, the piece said last time, whose filter was worked out ahead (a speed that's
+         * changing meanwhile lands a piece later): kept within it */
+        int32_t said = v->next_piece;
+        if (said >= 0 && v->speed >= 0) {
+          int32_t lo = said << 16, hi = lo + 0xffff;
+          v->piece_pos = v->piece_pos < lo ? lo : (v->piece_pos > hi ? hi : v->piece_pos);
+        }
+      }
+      v->started = 1;
+      int32_t piece = v->piece_pos >> 16, speed = v->speed;
+      if (piece < v->piece_lo || piece >= v->piece_hi) {
+        left = 0;
+        amp = 0;
+        v->held = 0;
+        break;
+      }
+      int32_t next = (v->piece_pos + speed) >> 16;
+      if (next < v->piece_lo || next >= v->piece_hi) {
+        next = -1;
+      }
+      /* Fade out just before leaving the region, which a trim can put mid-word. */
+      uint32_t pieces_left = (uint32_t)(speed >= 0 ? v->piece_hi - piece : piece - v->piece_lo + 1);
+      uint32_t speed_abs = (uint32_t)(speed < 0 ? -speed : speed);
+      if (((uint64_t)pieces_left * CELP_SUB << 16) <= (uint64_t)(fade_steps + CELP_SUB) * speed_abs) {
+        left = 0;
+      }
+      v->next_piece = speed >= 0 ? next : -1;
+      uint32_t t = DWT->CYCCNT;
+      celp_advance(c, celp_frames, CELP_FRAMES, piece, next, speed < 0, &fx);
+      render_profile.cycles[4] += DWT->CYCCNT - t;
+      render_profile.synth_steps++;
     }
-    /* Fade out just before the end, which a trim can put mid-waveform. */
-    if (((end << 16) - pos) <= fade_span) {
-      left = 0;
-    }
-    int32_t blend;
-    if (spoken) {
-      blend = adpcm_at(speech, pos);
-    } else {
-      int32_t a = sample[at], b = sample[at + 1];
-      blend = a * 256 + (b - a) * (int32_t)((pos >> 8) & 0xff);
-    }
-    if (mode != FILTER_OFF) {
-      /* Chamberlin state variable filter, at half level for headroom in its resonance. */
-      int32_t in = blend >> 1;
-      low += (coef * band) >> 15;
-      int32_t high = in - low - ((FILTER_DAMP * band) >> 15);
-      band += (coef * high) >> 15;
-      blend = (mode == FILTER_LOW ? low : high) * 2;
-    }
-    acc[k] += (blend * amp) >> 15;
-    if (!(spoken && speech->warming)) {
-      pos += step;
-    }
+    int32_t x = celp_sample(c, (int32_t)fx.saw_step, ext ? ext[j] : 0) * 8; /* Q12 to 16 bits */
+    bus[j] += (x * amp) >> 15;
   }
   v->samples_left = left;
-  v->sample_pos = pos;
   v->amp = amp;
-  v->filter_low = low;
-  v->filter_band = band;
 }
 
 /* A tone's next n samples, added to acc. */
@@ -764,35 +740,122 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
  * the voices did, a third of the CPU before playing anything. */
 void audio_render_block(int16_t *out, int n)
 {
+  uint32_t t0 = DWT->CYCCNT;
   static int32_t part[STORE_LAYERS][AUDIO_BLOCK];
   int32_t level_peak[STORE_LAYERS] = { peak[0], peak[1] }, gain[STORE_LAYERS] = { mix_gain[0], mix_gain[1] };
 
   samples_into_step += n;
   sample_clock += n;
-  for (int i = 0; i < VOICES; i++) { /* the animated pitches and filters, a block at a time */
+  for (int i = 0; i < VOICES; i++) { /* the animated parameters, a block at a time */
     if (voices[i].samples_left > 0 || voices[i].amp > 0) {
       animate_voice(&voices[i], 0);
     }
   }
+  shed_load(-1); /* the knobs can take a voice somewhere dearer */
+  int effect = fx_now(INSTRUMENT_DRUMS);
+  int b_sounding = 0;
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    b_sounding |= v->instrument == INSTRUMENT_DRUMS && (v->samples_left > 0 || v->amp > 0 || v->preparing);
+  }
+  for (int i = 0; i < VOICES; i++) { /* A following B ends with it */
+    voice_t *v = &voices[i];
+    if (v->follows && (!b_sounding || effect != CELP_FX_SIDE_A)) {
+      v->follows = 0;
+      v->samples_left = 0;
+    }
+  }
+  uint32_t t1 = DWT->CYCCNT;
+  render_profile.cycles[2] += t1 - t0;
+  uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
   for (int inst = 0; inst < STORE_LAYERS; inst++) {
     for (int k = 0; k < n; k++) {
       part[inst][k] = 0;
     }
   }
-  for (int i = 0; i < VOICES; i++) {
+  for (int i = 0; i < VOICES; i++) { /* A first: B's talkbox can play it */
     voice_t *v = &voices[i];
-    if (v->samples_left == 0 && v->amp <= 0) {
+    if (v->instrument == INSTRUMENT_DRUMS || (v->samples_left == 0 && v->amp <= 0)) {
       continue;
     }
-    if (v->instrument == INSTRUMENT_DRUMS) {
-      render_drum(v, part[INSTRUMENT_DRUMS], n);
-    } else {
-      render_tone(v, part[INSTRUMENT_TONES], n);
-    }
+    render_tone(v, part[INSTRUMENT_TONES], n);
+    uint32_t t2 = DWT->CYCCNT;
+    voice_cycles[i] = t2 - t1;
+    render_profile.cycles[1] += t2 - t1;
+    render_profile.samples[1] += n;
+    t1 = t2;
   }
+  static celp_up_t bus_up;
+  static int32_t bus[BUS_MAX], side_a[BUS_MAX]; /* static: off the stack, which is short */
+  uint32_t bus_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
+  static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
+  if (!outputs_per_step) {
+    outputs_per_step = (uint32_t)(0x100000000ULL / bus_step);
+  }
+  int steps = (int)((bus_up.clock + (uint32_t)n * bus_step) >> 16);
+  celp_warps_left = 2; /* formant moves this block, about 7500 cycles each; more wait a step */
+  for (int j = 0; j < steps; j++) {
+    bus[j] = 0;
+  }
+  if (effect == CELP_FX_SIDE_A) { /* A at 8kHz, the output sample nearest each step, and its level */
+    static uint32_t side_a_energy; /* in 16ths, over about 4ms */
+    for (int j = 0; j < steps; j++) {
+      uint32_t k = ((uint32_t)j * outputs_per_step) >> 16;
+      int32_t x = part[INSTRUMENT_TONES][k < (uint32_t)n ? k : (uint32_t)n - 1];
+      int32_t a = (x < 0 ? -x : x) >> 4;
+      side_a[j] = x;
+      side_a_energy += (uint32_t)(a * a) / 32 - side_a_energy / 32;
+    }
+    celp_ext_rms = celp_isqrt(side_a_energy) << 4;
+  }
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument != INSTRUMENT_DRUMS || (v->samples_left == 0 && v->amp <= 0)) {
+      continue;
+    }
+    uint32_t t_in = DWT->CYCCNT;
+    render_celp(v, bus, effect == CELP_FX_SIDE_A ? side_a : 0, steps, outputs_per_step, effect);
+    voice_cycles[i] = DWT->CYCCNT - t_in;
+    uint32_t t2 = DWT->CYCCNT;
+    render_profile.cycles[0] += t2 - t1;
+    render_profile.samples[0] += n;
+    t1 = t2;
+  }
+  /* B's compressor: so speech, which comes and goes, can stand up to A's steady tones. The
+   * bus's level follows its peaks (at once up, slowly down) and its gain brings them toward
+   * B_COMP_TARGET, by up to B_COMP_BOOST, and down for anything above. */
+  static int32_t comp_env, comp_gain = 4096;
+  for (int j = 0; j < steps; j++) {
+    int32_t x = bus[j], ax = x < 0 ? -x : x;
+    comp_env = ax > comp_env ? ax : comp_env - (comp_env >> B_COMP_RELEASE) - (comp_env > 0);
+    int32_t want = comp_env > B_COMP_TARGET / (B_COMP_BOOST / 4096) ? (int32_t)(((uint32_t)B_COMP_TARGET << 12) / (uint32_t)comp_env) /* 32 bits: one udiv */
+                                                                  : B_COMP_BOOST;
+    /* down at once, so nothing gets past the target (a tone ringing in a formant under effect
+     * 14 jumps faster than any attack), and up gently */
+    comp_gain = want < comp_gain ? want : comp_gain + ((want - comp_gain) >> 8);
+    bus[j] = (int32_t)(((int64_t)x * comp_gain) >> 12);
+  }
+  celp_clock += (uint32_t)steps;
+  int32_t *drums = part[INSTRUMENT_DRUMS];
+  for (int k = 0, j = 0; k < n; k++) { /* the bus, up to the output rate */
+    bus_up.clock += bus_step;
+    if (bus_up.clock >= 0x10000UL) {
+      bus_up.clock -= 0x10000UL;
+      celp_up_push(&bus_up, bus[j++]);
+    }
+    drums[k] += celp_up_at(&bus_up, bus_up.clock);
+  }
+  uint32_t t3 = DWT->CYCCNT;
+  render_profile.cycles[0] += t3 - t1;
+  render_profile.cycles[5] += t3 - t1;
+  t1 = t3;
   int talking = talk.active;
+  static int32_t a_dry = 256; /* under effect 13 A's heard only through B: fading out over 5ms */
+  int32_t a_want = effect == CELP_FX_SIDE_A ? 0 : 256;
   for (int k = 0; k < n; k++) {
     int32_t mix = 0;
+    a_dry += (a_want > a_dry) - (a_want < a_dry);
+    part[INSTRUMENT_TONES][k] = (part[INSTRUMENT_TONES][k] * a_dry) >> 8;
     for (int inst = 0; inst < STORE_LAYERS; inst++) {
       int32_t p = (part[inst][k] * gain[inst]) >> 8;
       int32_t level = p < 0 ? -p : p, was = level_peak[inst];
@@ -807,73 +870,127 @@ void audio_render_block(int16_t *out, int n)
   }
   peak[0] = level_peak[0];
   peak[1] = level_peak[1];
+  uint32_t t4 = DWT->CYCCNT;
+  render_profile.cycles[3] += t4 - t1;
+  NVIC_SetPendingIRQ(AES_IRQn); /* B's next filters, once this is done */
+  if (t4 - t0 > worst_block.total) {
+    uint32_t in_voices = 0;
+    worst_block.total = t4 - t0;
+    worst_block.before = t_voices - t0;
+    for (int i = 0; i < VOICES; i++) {
+      voice_t *v = &voices[i];
+      worst_block.cycles[i] = voice_cycles[i];
+      in_voices += voice_cycles[i];
+      worst_block.speed[i] = v->samples_left > 0 || v->amp > 0 ? v->speed : 0;
+      worst_block.formant[i] = v->formant;
+      worst_block.instrument[i] = v->samples_left > 0 || v->amp > 0 ? (int8_t)v->instrument : -1;
+      worst_block.at[i] = (int8_t)v->celp.at;
+    }
+    worst_block.after = t4 - t_voices - in_voices;
+    worst_block.effect = (int8_t)effect;
+    worst_block.warps_left = celp_warps_left;
+  }
+}
+
+/* Background work for B's decoders, below the audio and the sequencer: the AES interrupt, which
+ * nothing else uses, pended at the end of each block. */
+void AES_IRQHandler(void)
+{
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument == INSTRUMENT_DRUMS && !v->preparing && (v->samples_left > 0 || v->amp > 0)) {
+      celp_prepare(&v->celp);
+    }
+  }
 }
 
 /* Start a sound. From the sequencer its length comes from the recording; a finger holds it.
- * A drum plays from and to these points in kit_data. */
-static void start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to, int clip,
-                           int backwards)
+ * A drum plays from and to these points on the kit's timeline. Its decoder's first excitation
+ * is made with interrupts on: called from the sequencer or the keys, that's below the audio's
+ * level, so it doesn't make the audio late however many start at once. */
+static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, uint32_t to)
 {
-  static int oldest;
   int use = -1;
 
   __disable_irq();
   for (int i = 0; i < VOICES; i++) {
-    if (voices[i].sound == s && voices[i].instrument == inst) {
+    if (voices[i].sound == s && voices[i].instrument == inst && !voices[i].preparing) {
       use = i;
     }
   }
-  if (use < 0) {
-    use = oldest;
-    oldest = (oldest + 1) % VOICES;
+  /* Otherwise a silent voice, and failing that the one that started longest ago: cutting off
+   * a voice clicks, so never one still sounding while another is free. */
+  for (int i = 0; use < 0 && i < VOICES; i++) {
+    if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
+      use = i;
+    }
+  }
+  for (int i = 0; use < 0 || i < VOICES; i++) {
+    if (i == VOICES) {
+      __enable_irq();
+      return -1; /* every voice being started: can't happen with fewer than VOICES callers */
+    }
+    if (!voices[i].preparing && (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
+      use = i;
+    }
   }
   voice_t *v = &voices[use];
+  v->preparing = 1;
+  v->follows = 0;
+  v->samples_left = 0; /* silent, so the audio leaves it be */
+  v->amp = 0;
   v->sound = s;
   v->instrument = inst;
+  v->pattern = (int8_t)sides[inst].pattern;
   v->plain = plain;
   if (v->instrument == INSTRUMENT_DRUMS) {
-    v->spoken = clip >= 0;
-    if (v->spoken) {
-      if (backwards) {
-        adpcm_start_backwards(&v->speech, clip, v->backwards);
-      } else {
-        adpcm_start(&v->speech, clip);
-      }
-      v->sample_end = v->speech.length;
-    } else {
-      v->sample = &kit_data[from];
-      v->sample_end = to - from;
-    }
-    v->sample_pos = 0;
-    v->filter_low = v->filter_band = 0;
+    /* The pieces its region covers on the CELP timeline */
+    int32_t lo = (int32_t)(from / CELP_SUB), hi = (int32_t)((to + CELP_SUB - 1) / CELP_SUB);
+    hi = hi > CELP_PIECES ? CELP_PIECES : hi;
+    v->piece_lo = lo < hi ? lo : hi - 1;
+    v->piece_hi = hi;
+    v->started = 0;
+    celp_start(&v->celp);
   } else {
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];
   }
   animate_voice(v, 1);
+  if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
+    v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
+    if (v->speed >= 0) { /* (backwards, the first piece is quiet while the next is made) */
+      celp_voice_t *c = &v->celp; /* and its first filter, which celp_advance then finds ready */
+      c->frames = celp_frames;
+      c->frame_count = CELP_FRAMES;
+      c->fx.formant = v->formant;
+      celp_effect(fx_now(INSTRUMENT_DRUMS), celp_clock, &c->fx);
+      c->want = v->piece_pos >> 16;
+      __enable_irq();
+      celp_excite_to(c, celp_frames, v->piece_pos >> 16, CELP_WARM);
+      celp_prepare(c);
+      __disable_irq();
+    }
+  }
   if (held || plain || inst == INSTRUMENT_DRUMS) {
     v->samples_left = HELD_FOREVER; /* a drum ends with its region */
   } else {
     int fraction;
     int point = position(&fraction);
     int kind = KIND(PARAM_LENGTH, inst);
-    v->samples_left = length_samples(automation_value(sides[inst].pattern, s, kind, point, fraction), inst, s);
+    v->samples_left = length_samples(automation_value(sides[inst].pattern, s, kind, point, fraction, 0), inst, s);
   }
   v->held = held;
   v->started_at = sample_clock;
+  v->preparing = 0;
   fired |= 1U << s;
+  shed_load(use);
   __enable_irq();
+  return use;
 }
 
-static void start_voice_on(int inst, int s, int held)
+static int start_voice_on(int inst, int s, int held)
 {
-  int clip = -1;
-  int fx = fx_now(inst), backwards = fx == FX_SPEAK_BACKWARDS || fx == FX_PHRASE_BACKWARDS;
-  int row = fx == FX_SPEAK || fx == FX_SPEAK_BACKWARDS ? 0 : (fx == FX_PHRASE || fx == FX_PHRASE_BACKWARDS ? 1 : -1);
-  if (inst == INSTRUMENT_DRUMS && row >= 0 && tv_fx[row][s] != TV_NONE) {
-    clip = tv_fx[row][s]; /* FX_SPEAK: key 1 says "one" */
-  }
-  start_voice_at(inst, s, held, 0, region_start[s], region_end[s], clip, backwards);
+  return start_voice_at(inst, s, held, 0, region_start[s], region_end[s]);
 }
 
 /* A finger plays the current instrument. */
@@ -943,18 +1060,47 @@ static void schedule_next_step(void)
   RTC->COMP0 = next_tick;
 }
 
+/* Under effect 13 B's voices play A, so A's notes move to B's: each B note starts A's latest
+ * notes (those on the last step of A's pattern with any, at or before this one, going round),
+ * in place of the last B note's, and they sound as long as B does. A's own steps start nothing
+ * meanwhile. */
 static void fire_step(void)
 {
   samples_into_step = 0;
-  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+  int talkbox = sides[INSTRUMENT_TONES].playing && sides[INSTRUMENT_DRUMS].playing &&
+                fx_now(INSTRUMENT_DRUMS) == CELP_FX_SIDE_A;
+  int b_notes = 0;
+  for (int inst = STORE_LAYERS - 1; inst >= 0; inst--) { /* B first, for A to follow */
     uint16_t bits = layers[inst][sides[inst].pattern][step] & (uint16_t)~skip_next_step[inst];
     skip_next_step[inst] = 0;
     if (!sides[inst].playing) {
       continue;
     }
+    if (inst == INSTRUMENT_TONES && talkbox) {
+      bits = 0;
+      for (int k = 0; b_notes && !bits && k < STEPS; k++) {
+        bits = layers[inst][sides[inst].pattern][(step + STEPS - k) % STEPS];
+      }
+      for (int i = 0; bits && i < VOICES; i++) { /* replacing those the last B note started */
+        __disable_irq();
+        if (voices[i].follows && !(bits & (1U << voices[i].sound))) {
+          voices[i].follows = 0;
+          voices[i].samples_left = 0;
+        }
+        __enable_irq();
+      }
+    }
     for (int s = 0; s < SOUNDS; s++) {
       if (bits & (1U << s)) {
-        start_voice_on(inst, s, 0);
+        int use = start_voice_on(inst, s, 0);
+        if (inst == INSTRUMENT_DRUMS) {
+          b_notes = 1;
+        } else if (talkbox && use >= 0) {
+          __disable_irq();
+          voices[use].samples_left = HELD_FOREVER;
+          voices[use].follows = 1;
+          __enable_irq();
+        }
       }
     }
   }
@@ -1863,6 +2009,20 @@ static int knob_filtered(int param)
   return a > b ? (b > v ? b : (a > v ? v : a)) : (a > v ? a : (b > v ? v : b));
 }
 
+/* The knob's no longer recording: its sounds go back to what's recorded. */
+static void recording_off(int param)
+{
+  for (int inst = 0; inst < STORE_LAYERS; inst++) {
+    for (int s = 0; s < SOUNDS; s++) {
+      recording_on[inst][s][param] = 0;
+    }
+  }
+}
+
+/* Turned while write is held, a knob keeps recording, still or not, until write is let go: as on
+ * other POs, so holding write through a pattern sets every note that passes. */
+static int knob_latched[AUTO_PARAMS];
+
 /* A knob only records once it moves from where it was when recording became possible. */
 static void record_knob_disarm(void)
 {
@@ -1871,6 +2031,8 @@ static void record_knob_disarm(void)
     last_knob[a] = -1;
     knob_active_ms[a] = 0;
     last_point[a] = -1;
+    knob_latched[a] = 0;
+    recording_off(a);
   }
 }
 
@@ -1896,15 +2058,20 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   if (last_knob[param] < 0) {
     last_knob[param] = knob;
   }
+  if (!holding_write) {
+    knob_latched[param] = 0;
+  }
   int moved = knob - last_knob[param];
   if (moved > KNOB_NOISE || moved < -KNOB_NOISE) {
     last_knob[param] = knob;
     active_ms[param] = KNOB_ACTIVE_MS;
-  } else if (active_ms[param] > 0) {
+    knob_latched[param] = holding_write;
+  } else if (active_ms[param] > 0 && !knob_latched[param]) {
     active_ms[param] -= KNOB_MS;
   }
   if (active_ms[param] <= 0) {
     last_point[param] = -1;
+    recording_off(param);
     return;
   }
 
@@ -1927,8 +2094,12 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   int full = 0;
   for (int s = 0; s < SOUNDS; s++) {
     if (sounds & (1U << s)) {
-      for (int i = 0; i < count; i++) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), from + i, value);
+      recording_value[instrument][s][param] = (int8_t)value;
+      recording_on[instrument][s][param] = 1;
+      /* Through the point ahead too, which the sound is already blending toward: the next
+       * reading writes from there on anyway. */
+      for (int i = 0; i <= count; i++) {
+        full |= automation_write(this_pattern, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
       }
       /* Length is read as a note starts, which the cursor has passed by the time the knob is
        * read: set it at this step's start, and on the note sounding now. */
@@ -1990,13 +2161,24 @@ static void trim_audition(int s, int knob)
   } else if (knob == 1 && to - from > AUDITION_SAMPLES(s)) {
     from = to - AUDITION_SAMPLES(s);
   }
-  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to, -1, 0);
+  start_voice_at(INSTRUMENT_DRUMS, s, 0, 1, from, to);
+}
+
+/* Where a trim point is, for the LCD: hundredths of a second into the sound's own recording, or
+ * past its first 10 seconds or before it, tenths of a second along the whole timeline. */
+static int trim_shown(int s, uint32_t point)
+{
+  uint32_t lo = kit_group_lo[s];
+  if (point >= lo && (point - lo) * 100 / kit_rate[s] < 1000) {
+    return (int)((point - lo) * 100 / kit_rate[s]);
+  }
+  return (int)(point * 10 / kit_rate[s]);
 }
 
 static void trim_poll(void)
 {
   int s = trim.key;
-  uint32_t lo = kit_group_lo[s], hi = kit_group_hi[s];
+  uint32_t lo = 0, hi = TIMELINE_END; /* a sound can be any window onto the whole timeline */
 
   for (int k = 0; k < 2; k++) {
     int value = knob_read_steady(k ? KNOB_RIGHT : KNOB_LEFT);
@@ -2025,7 +2207,7 @@ static void trim_poll(void)
       } else {
         region_end[s] = point < region_start[s] + REGION_MIN(s) ? region_start[s] + REGION_MIN(s) : point;
       }
-      show_message((int)(((k ? region_end[s] : region_start[s]) - lo) * 100 / kit_rate[s]));
+      show_message(trim_shown(s, k ? region_end[s] : region_start[s]));
     } else if (trim.pending[k] && (trim.rest_ms[k] += KNOB_MS) >= AUDITION_REST_MS) {
       trim.pending[k] = 0;
       trim_audition(s, k);
@@ -2033,8 +2215,14 @@ static void trim_poll(void)
   }
 }
 
-/* Trims save as 16-bit offsets into their group, coarser for a group too long for that. */
-static int trim_shift(int s)
+/* Trims save as 16-bit positions on the whole timeline, in 1ms steps, plus 1 (0 is untrimmed).
+ * Those saved before trims could reach past their own recording were offsets into it, coarser for
+ * a long one, under the kit's plain id; they still load. */
+#define TRIM_SHIFT 3
+#define TRIM_WHOLE_ID (KIT_ID ^ 0xa5a5U) /* the kit the trims were made on, saved the newer way */
+_Static_assert((TIMELINE_END >> TRIM_SHIFT) < 0xffffU, "trims won't fit 16 bits");
+
+static int trim_shift_old(int s)
 {
   int shift = 0;
 
@@ -2047,19 +2235,23 @@ static int trim_shift(int s)
 /* Trims made on a different kit point at the wrong audio, so they're dropped. */
 static void regions_load(void)
 {
-  int same_kit = store.settings[SETTING_KIT_ID] == KIT_ID;
+  int whole = store.settings[SETTING_KIT_ID] == TRIM_WHOLE_ID, old = store.settings[SETTING_KIT_ID] == KIT_ID;
 
   for (int s = 0; s < KIT_SOUNDS; s++) {
-    uint32_t lo = kit_group_lo[s], hi = kit_group_hi[s];
     uint32_t start = store.settings[SETTING_TRIM + 2 * s], end = store.settings[SETTING_TRIM + 2 * s + 1];
     region_start[s] = kit_start[s];
     region_end[s] = kit_end[s];
-    if (!same_kit || !start || !end) {
+    if (!(whole || old) || !start || !end) {
       continue;
     }
-    start = lo + ((start - 1) << trim_shift(s));
-    end = lo + ((end - 1) << trim_shift(s));
-    if (start + REGION_MIN(s) <= end && end <= hi) {
+    if (whole) {
+      start = (start - 1) << TRIM_SHIFT;
+      end = (end - 1) << TRIM_SHIFT;
+    } else {
+      start = kit_group_lo[s] + ((start - 1) << trim_shift_old(s));
+      end = kit_group_lo[s] + ((end - 1) << trim_shift_old(s));
+    }
+    if (start + REGION_MIN(s) <= end && end <= TIMELINE_END) {
       region_start[s] = start;
       region_end[s] = end;
     }
@@ -2089,11 +2281,10 @@ static void regions_store(void)
 {
   for (int s = 0; s < KIT_SOUNDS; s++) {
     int trimmed = region_start[s] != kit_start[s] || region_end[s] != kit_end[s];
-    int shift = trim_shift(s);
-    store.settings[SETTING_TRIM + 2 * s] = trimmed ? (uint16_t)(((region_start[s] - kit_group_lo[s]) >> shift) + 1) : 0;
-    store.settings[SETTING_TRIM + 2 * s + 1] = trimmed ? (uint16_t)(((region_end[s] - kit_group_lo[s]) >> shift) + 1) : 0;
+    store.settings[SETTING_TRIM + 2 * s] = trimmed ? (uint16_t)((region_start[s] >> TRIM_SHIFT) + 1) : 0;
+    store.settings[SETTING_TRIM + 2 * s + 1] = trimmed ? (uint16_t)((region_end[s] >> TRIM_SHIFT) + 1) : 0;
   }
-  store.settings[SETTING_KIT_ID] = KIT_ID;
+  store.settings[SETTING_KIT_ID] = TRIM_WHOLE_ID;
 }
 
 /* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
@@ -2139,6 +2330,7 @@ static void save_changes(void)
 
 /* Saving stalls the CPU, and with it audio, so it waits for every sound to finish. */
 static int save_wanted;
+volatile uint32_t futel_mailbox; /* see the main loop */
 
 static int all_silent(void)
 {
@@ -2174,7 +2366,7 @@ static void sleep_until_key(void)
   RTC->IFC = RTC_IFC_COMP1;
   RTC->IEN |= RTC_IEN_COMP1;
   SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
-  while (!keys_raw()) {
+  while (!keys_raw() && (futel_mailbox >> 24) != 0xC1 && (futel_mailbox >> 24) != 0xC2) {
     clock_update();
     if ((int)(clock_seconds / 60) != shown) {
       shown = (int)(clock_seconds / 60);
@@ -2200,6 +2392,102 @@ static void sleep_until_key(void)
   draw_frame();
 }
 
+#ifdef CELP_BENCH
+/* For a debugger: cycles each part of the decoder takes, measured at boot with interrupts off. */
+volatile struct {
+  uint32_t excite, plan, plan_formant, postfilter_plan, advance, advance_back, sample, sample_back, sink;
+  uint32_t cases[6][3]; /* per piece: cycles in all, the most at its start, the most in a sample */
+} celp_bench;
+
+static void celp_benchmark(void)
+{
+  static celp_voice_t v;
+  celp_fx_t fx = { 0 };
+  int32_t sink = 0;
+  __disable_irq();
+  celp_start(&v);
+  celp_advance(&v, celp_frames, CELP_FRAMES, 2000, 2001, 0, &fx);
+  uint32_t t = DWT->CYCCNT;
+  for (int i = 0; i < 100; i++) {
+    celp_excite(&v, celp_frames, 2001 + i);
+  }
+  celp_bench.excite = (DWT->CYCCNT - t) / 100;
+  t = DWT->CYCCNT;
+  for (int i = 0; i < 100; i++) {
+    celp_plan(&v, celp_frames, CELP_FRAMES, 2000 + i, &fx, &v.now);
+  }
+  celp_bench.plan = (DWT->CYCCNT - t) / 100;
+  fx.formant = 60;
+  t = DWT->CYCCNT;
+  for (int i = 0; i < 100; i++) {
+    celp_plan(&v, celp_frames, CELP_FRAMES, 2000 + i, &fx, &v.now);
+  }
+  celp_bench.plan_formant = (DWT->CYCCNT - t) / 100;
+  fx.formant = 0;
+  t = DWT->CYCCNT;
+  for (int i = 0; i < 100; i++) {
+    celp_postfilter_plan(&v, v.now.a);
+  }
+  celp_bench.postfilter_plan = (DWT->CYCCNT - t) / 100;
+  celp_start(&v);
+  uint32_t adv = 0, smp = 0;
+  for (int i = 0; i < 200; i++) {
+    t = DWT->CYCCNT;
+    celp_advance(&v, celp_frames, CELP_FRAMES, 2000 + i, 2001 + i, 0, &fx);
+    adv += DWT->CYCCNT - t;
+    t = DWT->CYCCNT;
+    for (int j = 0; j < CELP_SUB; j++) {
+      sink += celp_sample(&v, 0, 0);
+    }
+    smp += DWT->CYCCNT - t;
+  }
+  celp_bench.advance = adv / 200;
+  celp_bench.sample = smp / (200 * CELP_SUB);
+  celp_start(&v);
+  adv = smp = 0;
+  for (int i = 0; i < 200; i++) {
+    t = DWT->CYCCNT;
+    celp_advance(&v, celp_frames, CELP_FRAMES, 2400 - i, 2399 - i, 1, &fx);
+    adv += DWT->CYCCNT - t;
+    t = DWT->CYCCNT;
+    for (int j = 0; j < CELP_SUB; j++) {
+      sink += celp_sample(&v, 0, 0);
+    }
+    smp += DWT->CYCCNT - t;
+  }
+  celp_bench.advance_back = adv / 200;
+  celp_bench.sample_back = smp / (200 * CELP_SUB);
+  /* What patterns can ask for: 16x either way (a jump every piece), and the formants moved. */
+  static const struct { int8_t step, formant; } cases[6] = { { 1, 0 }, { 16, 0 }, { -1, 0 }, { -14, 0 }, { 1, -110 }, { -1, -110 } };
+  for (int c = 0; c < 6; c++) {
+    celp_start(&v);
+    fx.formant = cases[c].formant;
+    uint32_t all = 0, most_start = 0, most_sample = 0;
+    int32_t at = cases[c].step > 0 ? 100 : 6600;
+    for (int i = 0; i < 100; i++) {
+      t = DWT->CYCCNT;
+      celp_advance(&v, celp_frames, CELP_FRAMES, at, at + cases[c].step, cases[c].step < 0, &fx);
+      uint32_t d = DWT->CYCCNT - t;
+      all += d;
+      most_start = i > 2 && d > most_start ? d : most_start;
+      for (int j = 0; j < CELP_SUB; j++) {
+        t = DWT->CYCCNT;
+        sink += celp_sample(&v, 0, 0);
+        d = DWT->CYCCNT - t;
+        all += d;
+        most_sample = i > 2 && d > most_sample ? d : most_sample;
+      }
+      at += cases[c].step;
+    }
+    celp_bench.cases[c][0] = all / 100;
+    celp_bench.cases[c][1] = most_start;
+    celp_bench.cases[c][2] = most_sample;
+  }
+  celp_bench.sink = (uint32_t)sink;
+  __enable_irq();
+}
+#endif
+
 int main(void)
 {
   uint32_t last_keys = 0;
@@ -2215,6 +2503,9 @@ int main(void)
     delay_us(1000000);
   }
   audio_init();
+#ifdef CELP_BENCH
+  celp_benchmark();
+#endif
   for (int s = 0; s < SOUNDS; s++) {
     low_steps[s] = audio_phase_step(dtmf_low[s / 4]);
     high_steps[s] = audio_phase_step(dtmf_high[s % 4]);
@@ -2274,7 +2565,8 @@ int main(void)
 #endif
   clock_init_from_build();
   led_scan_start();
-  trigger(0);
+  NVIC_SetPriority(AES_IRQn, APP_IRQ_PRIORITY + 1); /* AES_IRQHandler: below everything but this */
+  NVIC_EnableIRQ(AES_IRQn);
 
   for (;;) {
     uint32_t keys = keys_read();
@@ -2531,6 +2823,51 @@ int main(void)
       record_knob_disarm();
     }
 
+    /* A debugger's way to edit patterns: write futel_mailbox over SWD while stopped.
+     *   0xC1 << 24 | params << 16 | patterns   clear B's recorded moves: params bit 0 speed,
+     *                                          bit 1 formants; patterns a mask, bit 0 pattern 1
+     * Answers 0x1C << 24 | lanes cleared, and saves. */
+    if ((futel_mailbox >> 24) == 0xC1 && !playing) {
+      uint32_t m = futel_mailbox;
+      int cleared = 0;
+      for (int p = 0; p < 16; p++) {
+        for (int a = 0; a < AUTO_PARAMS && (m >> p & 1); a++) {
+          if (m >> (16 + a) & 1) {
+            cleared += automation_clear_lane(p, -1, KIND(a, INSTRUMENT_DRUMS));
+          }
+        }
+      }
+      futel_mailbox = 0x1CUL << 24 | (uint32_t)cleared;
+      save_wanted = 1;
+    }
+    /*   0xC2 << 24 | sides << 16 | pattern << 8 | seconds   play (sides: bit 0 A, bit 1 B) from
+     *                                                       pattern (1-16; 0, as chained) and stop */
+    static uint32_t test_until, test_chain[STORE_LAYERS], test_length[STORE_LAYERS];
+    if ((futel_mailbox >> 24) == 0xC2 && !playing) {
+      uint32_t m = futel_mailbox;
+      int pattern = (int)(m >> 8 & 0xff);
+      for (int inst = 0; inst < STORE_LAYERS; inst++) {
+        test_chain[inst] = sides[inst].chain[0];
+        test_length[inst] = sides[inst].chain_length;
+        if (pattern >= 1 && pattern <= PATTERNS) {
+          sides[inst].chain[0] = (uint8_t)(pattern - 1);
+          sides[inst].chain_length = 1;
+        }
+      }
+      test_until = sample_clock + (m & 0xff) * SAMPLE_RATE;
+      futel_mailbox = 0x2CUL << 24;
+      start((int)(m >> 16 & 3));
+    }
+    if ((futel_mailbox >> 24) == 0x2C && (int32_t)(sample_clock - test_until) >= 0) {
+      stop_all();
+      cut_voices(INSTRUMENT_TONES);
+      cut_voices(INSTRUMENT_DRUMS);
+      for (int inst = 0; inst < STORE_LAYERS; inst++) {
+        sides[inst].chain[0] = (uint8_t)test_chain[inst];
+        sides[inst].chain_length = (uint8_t)test_length[inst];
+      }
+      futel_mailbox = 0x2DUL << 24; /* done */
+    }
     if (save_wanted && !playing && all_silent() && !talk.active) { /* saving stalls audio */
       save_wanted = 0;
       save_changes();
