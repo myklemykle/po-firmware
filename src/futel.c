@@ -256,6 +256,7 @@ typedef struct {
   int8_t started;     /* B: its first piece is under way */
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
   int8_t follows;     /* A, under effect 14 on B: started by a B note, and sounding while B does */
+  int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -398,7 +399,7 @@ static int32_t param_target(const voice_t *v, int param, int point, int fraction
     return base * 256;
   }
   int kind = KIND(param, v->instrument);
-  int value = automation_value(sides[v->instrument].pattern, v->sound, kind, point, fraction, base);
+  int value = automation_value(v->pattern, v->sound, kind, point, fraction, base);
   return (value > 127 ? 127 : (value < -127 ? -127 : value)) * 256;
 }
 
@@ -956,6 +957,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   v->amp = 0;
   v->sound = s;
   v->instrument = inst;
+  v->pattern = (int8_t)sides[inst].pattern;
   v->plain = plain;
   if (v->instrument == INSTRUMENT_DRUMS) {
     /* The pieces its region covers on the CELP timeline */
