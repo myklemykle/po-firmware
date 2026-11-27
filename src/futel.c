@@ -23,11 +23,9 @@
  *                        track; fx + 16 plays none. In write mode or holding write, while
  *                        playing, it records onto each step it's held over, 16 clearing them.
  *                        Effects on B change the speech as it's made: 1-4 morph its vowels
- *                        toward "ah", "ee", "eh" and "oo", 5 exaggerates them, 6 flips the
- *                        vocal tract inside out, 7 is a wah toward "oo", 8 and 9 freeze the
- *                        vocal tract for 80 and 320ms at a time, 10 whispers, 11 rings at the
- *                        voice's pitch, 12 and 13 are a low and a high talkbox, 14 a talkbox
- *                        playing side A, and 15 morphs toward "er".
+ *                        toward "ah", "ee", "er" and "oo", 5-12 are talkboxes on the notes of
+ *                        a scale (C major: 9-12 C D E F, 5-8 G A B C), 13 a talkbox playing
+ *                        side A, 14 whispers, and 15 freezes the vocal tract for 320ms at a time.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -255,7 +253,7 @@ typedef struct {
   int8_t formant;     /* B: the right knob, -127 to 127 */
   int8_t started;     /* B: its first piece is under way */
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
-  int8_t follows;     /* A, under effect 14 on B: started by a B note, and sounding while B does */
+  int8_t follows;     /* A, under effect 13 on B: started by a B note, and sounding while B does */
   int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
@@ -334,11 +332,9 @@ static struct {
  * that passes, 16 clearing them. What each effect does depends on the instrument. */
 #define FX_OFF 16 /* the key that means no effect */
 /* On B they change the speech as it's made (celp.h's celp_effect): 1-4 morph the vowels 60% toward
- * "ah", "ee", "eh" and "oo", 5 pushes them away from the speaker's average, 6 flips the higher
- * reflection coefficients' signs, 7 sweeps toward "oo" and back twice a second, 8 and 9 hold the
- * vocal tract for 80 and 320ms at a time, 10 whispers (pink noise for the voice), 11 rings at the
- * pitch, 12 and 13 are a talkbox (a 55 and a 220Hz sawtooth for the voice), 14 is a talkbox
- * playing side A, and 15 morphs toward "er". */
+ * "ah", "ee", "er" and "oo", 5-12 are talkboxes (a sawtooth for the voice) on a scale's notes, 9-12
+ * the first four from low to high and 5-8 the rest up to the octave, 13 is a talkbox playing side
+ * A, 14 whispers (pink noise for the voice) and 15 holds the vocal tract for 320ms at a time. */
 static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
 static int live_fx_key = -1;
 
@@ -790,7 +786,6 @@ void audio_render_block(int16_t *out, int n)
     t1 = t2;
   }
   static celp_up_t bus_up;
-  static celp_comb_t ring;
   static int32_t bus[BUS_MAX], side_a[BUS_MAX]; /* static: off the stack, which is short */
   uint32_t bus_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
   static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
@@ -813,8 +808,6 @@ void audio_render_block(int16_t *out, int n)
     }
     celp_ext_rms = celp_isqrt(side_a_energy) << 4;
   }
-  int ring_lag = CELP_LAG_MIN;
-  uint32_t newest = 0;
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
     if (v->instrument != INSTRUMENT_DRUMS || (v->samples_left == 0 && v->amp <= 0)) {
@@ -823,19 +816,10 @@ void audio_render_block(int16_t *out, int n)
     uint32_t t_in = DWT->CYCCNT;
     render_celp(v, bus, effect == CELP_FX_SIDE_A ? side_a : 0, steps, outputs_per_step, effect);
     voice_cycles[i] = DWT->CYCCNT - t_in;
-    if (v->started && (newest == 0 || (int32_t)(v->started_at - newest) > 0)) {
-      newest = v->started_at;
-      ring_lag = v->celp.now.lag; /* the ring follows the newest voice's pitch */
-    }
     uint32_t t2 = DWT->CYCCNT;
     render_profile.cycles[0] += t2 - t1;
     render_profile.samples[0] += n;
     t1 = t2;
-  }
-  if (effect == CELP_FX_RING) {
-    for (int j = 0; j < steps; j++) {
-      bus[j] = celp_comb(&ring, bus[j] >> 3, ring_lag) << 3;
-    }
   }
   /* B's compressor: so speech, which comes and goes, can stand up to A's steady tones. The
    * bus's level follows its peaks (at once up, slowly down) and its gain brings them toward
@@ -866,7 +850,7 @@ void audio_render_block(int16_t *out, int n)
   render_profile.cycles[5] += t3 - t1;
   t1 = t3;
   int talking = talk.active;
-  static int32_t a_dry = 256; /* under effect 14 A's heard only through B: fading out over 5ms */
+  static int32_t a_dry = 256; /* under effect 13 A's heard only through B: fading out over 5ms */
   int32_t a_want = effect == CELP_FX_SIDE_A ? 0 : 256;
   for (int k = 0; k < n; k++) {
     int32_t mix = 0;
@@ -1076,7 +1060,7 @@ static void schedule_next_step(void)
   RTC->COMP0 = next_tick;
 }
 
-/* Under effect 14 B's voices play A, so A's notes move to B's: each B note starts A's latest
+/* Under effect 13 B's voices play A, so A's notes move to B's: each B note starts A's latest
  * notes (those on the last step of A's pattern with any, at or before this one, going round),
  * in place of the last B note's, and they sound as long as B does. A's own steps start nothing
  * meanwhile. */

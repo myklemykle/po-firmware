@@ -16,8 +16,7 @@
  * costs a little more than forwards and no more memory than a piece.
  *
  * What can be changed as it plays (celp_fx_t), each piece:
- *   the filter   morphed toward a vowel, its vowels pushed away from the speaker's average, its
- *                higher coefficients' signs flipped, or held for a while; and its formants moved
+ *   the filter   morphed toward a vowel, or held for a while; and its formants moved
  *                up or down without the pitch (the allpass warp, z^-1 -> (z^-1 - l)/(1 - l z^-1))
  *   the source   the excitation itself, or pink noise (a whisper), a sawtooth (a talkbox), or
  *                something from outside, each at the excitation's level
@@ -79,7 +78,7 @@ extern const int16_t celp_vowel_k[CELP_VOWELS][CELP_ORDER]; /* Q15 */
 extern const int16_t celp_mean_k[CELP_ORDER];               /* the speaker's average vowel, Q15 */
 extern const uint8_t celp_book[CELP_BOOK][CELP_PULSES];     /* place, and 0x80 for a negative pulse */
 
-enum { CELP_FILTER_PLAIN, CELP_FILTER_MORPH, CELP_FILTER_EXAGGERATE, CELP_FILTER_FLIP, CELP_FILTER_FREEZE };
+enum { CELP_FILTER_PLAIN, CELP_FILTER_MORPH, CELP_FILTER_FREEZE };
 enum { CELP_SOURCE_CELP, CELP_SOURCE_PINK, CELP_SOURCE_SAW, CELP_SOURCE_EXT };
 
 typedef struct {
@@ -457,18 +456,6 @@ static int celp_plan_k(celp_voice_t *v, const celp_frame_t *frames, uint32_t fra
     }
     break;
   }
-  case CELP_FILTER_EXAGGERATE: /* 1.6 times as far from the average, kept to 0.97: past that
-                                  the resonances ring loud enough to clip */
-    for (int i = 0; i < CELP_ORDER; i++) {
-      int32_t x = celp_mean_k[i] + (((k[i] - celp_mean_k[i]) * 410) >> 8);
-      k[i] = (int16_t)(x > 31785 ? 31785 : (x < -31785 ? -31785 : x));
-    }
-    break;
-  case CELP_FILTER_FLIP:
-    for (int i = 2; i < CELP_ORDER; i++) {
-      k[i] = (int16_t)-k[i];
-    }
-    break;
   }
   if (fx->formant) {
     celp_warp(k, -(int32_t)fx->formant * 9830 / 127); /* up to 0.3 either way */
@@ -917,76 +904,43 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
   return celp_clamp((t * v->agc) >> 12);
 }
 
-/* futel's effects on B, 1-15 (anything else is none). 11, the ring, is a comb on the whole bus
- * (celp_comb_t), so here it's none; 14 takes side A's sound as the source. clock is in samples. */
-enum { CELP_FX_RING = 11, CELP_FX_SIDE_A = 14 };
+/* futel's effects on B, 1-15 (anything else is none). clock is in samples.
+ *   1-4     morph 60% toward "ah", "ee", "er" and "oo"
+ *   5-12    talkboxes on a scale's notes: 9-12 its first four, low to high, then 5-8 the rest up
+ *           to the octave
+ *   13      a talkbox playing side A's sound
+ *   14      a whisper: pink noise for the voice
+ *   15      the vocal tract held for 320ms at a time */
+enum { CELP_FX_SIDE_A = 13 };
+
+/* The talkboxes' notes, the scale's eight from low to high, in Q32 cycles a sample: C major from
+ * C3 (130.81Hz) to C4 until something sets another scale. */
+static uint32_t celp_scale_step[8] = { 70229587, 78830046, 88483735, 93745252,
+                                       105225488, 118111616, 132575807, 140459174 };
+
 static inline void celp_effect(int n, uint32_t clock, celp_fx_t *fx)
 {
-  static const uint8_t morphs[16] = { 0, CELP_VOWEL_AH + 1, CELP_VOWEL_EE + 1, CELP_VOWEL_EH + 1, CELP_VOWEL_OO + 1,
-                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CELP_VOWEL_ER + 1 };
+  static const uint8_t morphs[5] = { 0, CELP_VOWEL_AH + 1, CELP_VOWEL_EE + 1, CELP_VOWEL_ER + 1, CELP_VOWEL_OO + 1 };
   int8_t formant = fx->formant;
+  (void)clock;
   memset(fx, 0, sizeof *fx);
   fx->formant = formant;
   n = n >= 1 && n <= 15 ? n : 0;
-  if (morphs[n]) { /* 60% of the way to a vowel */
+  if (n >= 1 && n <= 4) { /* 60% of the way to a vowel */
     fx->filter = CELP_FILTER_MORPH;
     fx->vowel = (uint8_t)(morphs[n] - 1);
     fx->amount = 154;
-  }
-  switch (n) {
-  case 5:
-    fx->filter = CELP_FILTER_EXAGGERATE;
-    break;
-  case 6:
-    fx->filter = CELP_FILTER_FLIP;
-    break;
-  case 7: { /* wah: toward "oo" and back, twice a second, 0-70% */
-    uint32_t phase = (clock * (uint32_t)((2ULL << 32) / CELP_RATE)) >> 16; /* Q16 cycles */
-    int32_t x = (int32_t)(phase & 0xffff) - 32768;                          /* -1 to 1, Q15 */
-    int32_t ax = x < 0 ? -x : x;
-    int32_t sine = (int32_t)(((int64_t)4 * x * (32768 - ax)) >> 15);        /* a parabola's sine */
-    fx->filter = CELP_FILTER_MORPH;
-    fx->vowel = CELP_VOWEL_OO;
-    fx->amount = (uint8_t)(90 + ((sine * 90) >> 15));
-    break;
-  }
-  case 8:
-    fx->filter = CELP_FILTER_FREEZE;
-    fx->hold = 16; /* 80ms */
-    break;
-  case 9:
+  } else if (n >= 5 && n <= 12) {
+    fx->source = CELP_SOURCE_SAW;
+    fx->saw_step = celp_scale_step[n >= 9 ? n - 9 : n - 1];
+  } else if (n == CELP_FX_SIDE_A) {
+    fx->source = CELP_SOURCE_EXT;
+  } else if (n == 14) {
+    fx->source = CELP_SOURCE_PINK;
+  } else if (n == 15) {
     fx->filter = CELP_FILTER_FREEZE;
     fx->hold = 64; /* 320ms */
-    break;
-  case 10:
-    fx->source = CELP_SOURCE_PINK;
-    break;
-  case 12:
-  case 13:
-    fx->source = CELP_SOURCE_SAW;
-    fx->saw_step = (uint32_t)(((n == 12 ? 55ULL : 220ULL) << 32) / CELP_RATE);
-    break;
-  case CELP_FX_SIDE_A:
-    fx->source = CELP_SOURCE_EXT;
-    break;
   }
-}
-
-/* The ring: a comb that feeds back at the pitch of the voice playing, at 8kHz. */
-#define CELP_COMB 256
-#define CELP_COMB_FEEDBACK 31130 /* 0.95 */
-#define CELP_COMB_LEVEL 2600     /* what comes out, for about the loudness that went in */
-typedef struct {
-  int16_t y[CELP_COMB];
-  uint32_t at;
-} celp_comb_t;
-
-static inline int32_t celp_comb(celp_comb_t *c, int32_t x, int lag)
-{
-  int32_t back = c->y[(c->at - (uint32_t)lag) & (CELP_COMB - 1)];
-  int32_t y = celp_clamp(x + ((back * CELP_COMB_FEEDBACK) >> 15));
-  c->y[c->at++ & (CELP_COMB - 1)] = (int16_t)y;
-  return (y * CELP_COMB_LEVEL) >> 15;
 }
 
 #endif

@@ -70,7 +70,6 @@ static void emit(int32_t x)
 static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), int formant, int effect)
 {
   static celp_voice_t v;
-  static celp_comb_t comb;
   celp_fx_t fx = { 0 };
   int32_t span = hi - lo;
   celp_start(&v);
@@ -94,7 +93,7 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
 #endif
       celp_advance(&v, celp_frames, CELP_FRAMES, idx, after, speed < 0, &fx);
     }
-    int32_t ext = (int32_t)(8000 * sin(2 * M_PI * 440 * t / CELP_RATE)); /* side A, for effect 14 */
+    int32_t ext = (int32_t)(8000 * sin(2 * M_PI * 440 * t / CELP_RATE)); /* side A, for effect 13 */
     static uint32_t ext_energy;
     int32_t ea = (ext < 0 ? -ext : ext) >> 4; /* its level, as futel keeps it: about 4ms of it */
     ext_energy += (uint32_t)(ea * ea) / 32 - ext_energy / 32;
@@ -102,9 +101,6 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
     int32_t x = celp_sample(&v, (int32_t)fx.saw_step, ext);
     if (prepare_every && t % prepare_every == 0) {
       celp_prepare(&v);
-    }
-    if (effect == CELP_FX_RING) {
-      x = celp_comb(&comb, x, v.now.lag);
     }
     emit(x);
   }
