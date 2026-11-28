@@ -15,6 +15,7 @@
 #define LED_LOW_US 2
 #define LED_MED_US 16
 #define LED_HIGH_US 40
+#define LED_FLASH_US 200 /* lit this long: the same drive, only longer */
 #define LED_ROW_US 250
 
 uint32_t cpu_mhz = 14;
@@ -158,7 +159,8 @@ static void led_cols_off(const uint8_t *levels, int level)
   }
 }
 
-/* One row per pass through the three phases: the columns start together and end by brightness. */
+/* One row per pass through the phases: the columns start together and end by brightness, the
+ * fourth only when something's flashing. */
 void TIMER1_IRQHandler(void)
 {
   static int row, phase;
@@ -193,10 +195,24 @@ void TIMER1_IRQHandler(void)
     led_cols_off(levels, LED_MED);
     led_timer_next(LED_HIGH_US - LED_MED_US);
     phase = 2;
-  } else {
+  } else if (phase == 2) {
     led_cols_off(levels, LED_HIGH);
+    int flashing = 0;
+    for (int col = 0; col < 4; col++) {
+      flashing |= levels[col] == LED_FLASH;
+    }
+    if (flashing) {
+      led_timer_next(LED_FLASH_US - LED_HIGH_US);
+      phase = 3;
+    } else {
+      pin_low(led_rows[row]);
+      led_timer_next(LED_ROW_US - LED_HIGH_US);
+      phase = 0;
+    }
+  } else {
+    led_cols_off(levels, LED_FLASH);
     pin_low(led_rows[row]);
-    led_timer_next(LED_ROW_US - LED_HIGH_US);
+    led_timer_next(LED_ROW_US - LED_FLASH_US);
     phase = 0;
   }
 }

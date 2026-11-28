@@ -1782,8 +1782,11 @@ static void talk_start(void)
 }
 
 static int message_sync = -1; /* showing SY<n> instead of a number */
-static uint8_t message_glyph[2][3]; /* or these, the first for the first half when there are two */
+static uint8_t message_glyph[3][3]; /* or these, one after another */
 static int message_glyphs;
+static int flash_ms;          /* these keys' LEDs flash, briefly */
+static uint16_t flash_keys;
+#define FLASH_MS 16 /* at the edge of seeing it */
 #define GLYPH_MESSAGE_MS 700 /* each */
 
 static void show_message(int value)
@@ -1801,8 +1804,9 @@ static void show_sync_mode(void)
   message_ms = MESSAGE_MS;
 }
 
-/* A's scale: its key (a flat as a small b after the letter), then maj, pen or bls; or oFF. */
-static void show_scale(int on)
+/* A's scale: its root (a flat as a small b after the letter), then maj, pen or bls, and oFF after
+ * those if asked; or just oFF. Its key's and kind's keys flash. */
+static void show_scale(int on, int off_after)
 {
   /* by key, C up: the letter and whether it's flat (C# and F# show as Db and Gb) */
   static const uint8_t letter[12] = { 0x39, 0x5e, 0x5e, 0x79, 0x79, 0x71, 0x3d, 0x3d, 0x77, 0x77, 0x7c, 0x7c };
@@ -1817,6 +1821,13 @@ static void show_scale(int on)
     return;
   }
   int key = (scale_key + kind_root[scale_kind]) % 12; /* the root that sounds */
+  flash_keys = (uint16_t)(1U << (12 + scale_kind));
+  for (int e = 1; e <= 12; e++) {
+    if (effect_root[e] == scale_key) {
+      flash_keys |= (uint16_t)(1U << (e - 1));
+    }
+  }
+  flash_ms = FLASH_MS;
   message_glyph[0][0] = letter[key];
   message_glyph[0][1] = (flats >> key) & 1 ? 0x7c : 0;
   message_glyph[0][2] = 0;
@@ -1824,7 +1835,12 @@ static void show_scale(int on)
     message_glyph[1][i] = kinds[scale_kind][i];
   }
   message_glyphs = 2;
-  message_ms = 2 * GLYPH_MESSAGE_MS;
+  if (off_after) {
+    message_glyph[2][0] = 0x5c;
+    message_glyph[2][1] = message_glyph[2][2] = 0x71;
+    message_glyphs = 3;
+  }
+  message_ms = message_glyphs * GLYPH_MESSAGE_MS;
 }
 
 static void cycle_bpm_preset(void)
@@ -1955,7 +1971,7 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
       }
       scale_latched = key + 1 < FX_OFF;
       __enable_irq();
-      show_scale(key + 1 < FX_OFF);
+      show_scale(key + 1 < FX_OFF, 0);
     } else {
       show_message(key + 1);
     }
@@ -2029,6 +2045,11 @@ static void update_leds(uint32_t held)
   }
   if (playing) {
     levels[step] = LED_MED;
+  }
+  for (int i = 0; flash_ms > 0 && i < 16; i++) {
+    if (flash_keys & (1U << i)) {
+      levels[i] = LED_FLASH;
+    }
   }
   for (int i = 0; i < 16; i++) {
     led_level[i] = levels[i];
@@ -2121,7 +2142,8 @@ static void draw_frame(void)
   if (message_ms > 0 && message_sync >= 0) {
     lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
   } else if (message_ms > 0 && message_glyphs) {
-    const uint8_t *g = message_glyph[message_glyphs == 2 && message_ms <= GLYPH_MESSAGE_MS];
+    int shown = message_glyphs - (message_ms + GLYPH_MESSAGE_MS - 1) / GLYPH_MESSAGE_MS;
+    const uint8_t *g = message_glyph[shown < 0 ? 0 : shown];
     lcd_glyphs(g[0], g[1], g[2]);
   } else if (message_ms <= 0 && talk_show_ms > 0) {
     int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
@@ -2901,6 +2923,9 @@ int main(void)
     if (pressed & KEY_PATTERN) {
       chain_started = 0;
     }
+    if ((pressed & KEY_FX) && instrument == INSTRUMENT_TONES) {
+      show_scale(1, !scale_latched); /* what FX + a number changes */
+    }
     if (released & KEY_FX) {
       live_fx = 0;
       live_fx_key = -1;
@@ -3178,6 +3203,9 @@ int main(void)
     audio_poll_plug();
     if (message_ms > 0) {
       message_ms--;
+    }
+    if (flash_ms > 0) {
+      flash_ms--;
     }
     if (tape_ms > 0) {
       tape_ms--;
