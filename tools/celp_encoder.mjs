@@ -7,7 +7,7 @@
  *   import { prepare, encodeRecording, assembleKit } from "./celp_encoder.mjs";
  *   const x = prepare(samples, rate);          // one recording: to 8kHz, peak-normalized, faded out
  *   const frames = encodeRecording(x);         // its 26-byte frames, as celp.h plays them
- *   const { image } = assembleKit([{ frames, length: x.length, names: ["hello"] }, ...]);
+ *   const { image } = assembleKit([{ frames, length: x.length, name: "hello" }, ...]);
  *                                              // the 16 keys: the PO's kit area's header and frames
  *
  * Each 20ms frame has ten reflection coefficients (the vocal tract, found by the autocorrelation
@@ -492,47 +492,39 @@ export function encodeRecording(x, progress) {
   return encode(padded, progress).frames;
 }
 
-/* A kit from recordings, in key order: { frames (encodeRecording's), length (its samples, before
- * the padding), names (one for each key it covers), cuts (where one key ends and the next starts,
- * in its samples: one fewer than its names), and offset (where in its first frame it starts, if not
- * at 0: splitKit's, for kits made otherwise) }, or { empty: true } for a key with nothing on it.
- * Between them they cover the 16 keys. Each key can be trimmed across its whole recording.
- * Returns kitImage's { image, id } and the layout. */
+/* A kit from sixteen recordings, one on each key in order: { frames (encodeRecording's), length (its
+ * samples, before the padding), name, and offset (where in its first frame it starts, if not at 0:
+ * splitKit's, for kits made otherwise) }, or { empty: true } for a key with nothing on it. A key
+ * plays its whole recording, and can be trimmed within it. Returns kitImage's { image, id } and the
+ * layout. */
 export function assembleKit(recordings) {
+  if (recordings.length !== KIT_SOUNDS) throw new Error(`a kit has ${KIT_SOUNDS} keys, not ${recordings.length}`);
   const layout = { names: [], starts: [], ends: [], lo: [], hi: [] };
   const blocks = [];
   let at = 0; /* in frames */
-  let silent = null; /* where the empty keys point: one silent frame, after everything else */
   const empties = [];
-  for (const r of recordings) {
+  recordings.forEach((r, k) => {
     if (r.empty) {
-      empties.push(layout.names.length);
+      empties.push(k);
       for (const f of ["names", "starts", "ends", "lo", "hi"]) layout[f].push(f === "names" ? "" : 0);
-      continue;
+      return;
     }
-    const cuts = r.cuts || [];
-    if (r.names.length !== cuts.length + 1) throw new Error("a recording has one more key than cuts");
-    const base = at * FRAME, lo = base + (r.offset || 0), edges = [lo, ...cuts.map((c) => base + c), base + r.length];
-    if (r.length > r.frames.length / FRAME_BYTES * FRAME) throw new Error("a recording is longer than its frames");
-    r.names.forEach((name, z) => {
-      if (!(edges[z] < edges[z + 1])) throw new Error(`${name}: empty, or its cuts out of order`);
-      layout.names.push(name);
-      layout.starts.push(edges[z]);
-      layout.ends.push(edges[z + 1]);
-      layout.lo.push(lo);
-      layout.hi.push(base + r.length);
-    });
+    const base = at * FRAME, lo = base + (r.offset || 0), hi = base + r.length;
+    if (!(lo < hi) || r.length > r.frames.length / FRAME_BYTES * FRAME) throw new Error(`${r.name}: no sound, or more than its frames`);
+    layout.names.push(r.name);
+    layout.starts.push(lo);
+    layout.ends.push(hi);
+    layout.lo.push(lo);
+    layout.hi.push(hi);
     blocks.push(r.frames);
     at += r.frames.length / FRAME_BYTES;
-  }
-  if (layout.names.length !== KIT_SOUNDS) throw new Error(`a kit has ${KIT_SOUNDS} keys, not ${layout.names.length}`);
-  if (empties.length) {
-    silent = SILENT_FRAMES;
+  });
+  if (empties.length) { /* they all point at one silent frame, after everything else */
     for (const k of empties) {
       layout.starts[k] = layout.lo[k] = at * FRAME;
       layout.ends[k] = layout.hi[k] = at * FRAME + FRAME;
     }
-    blocks.push(silent);
+    blocks.push(SILENT_FRAMES);
   }
   const frames = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
   let o = 0;
@@ -543,31 +535,21 @@ export function assembleKit(recordings) {
   return { ...kitImage(frames, layout), layout };
 }
 
-/* The other way: a kit read back (readKit's) as assembleKit's recordings. A run of keys sharing
- * one recording (the same lo and hi) is one recording; a key with no name is empty. */
+/* The other way: a kit read back (readKit's) as assembleKit's recordings, one per key; a key with no
+ * name is empty. Each keeps just the frames under its window, so a kit made otherwise (sounds
+ * sharing a recording, as the firmware's built-in kit once did) comes apart into separate ones. */
 export function splitKit(kit) {
-  const out = [];
   const count = kit.frames.length / FRAME_BYTES;
-  for (let k = 0; k < KIT_SOUNDS; ) {
-    if (!kit.names[k]) {
-      out.push({ empty: true });
-      k++;
-      continue;
-    }
-    let n = 1;
-    while (k + n < KIT_SOUNDS && kit.names[k + n] && kit.lo[k + n] === kit.lo[k] && kit.hi[k + n] === kit.hi[k]) n++;
-    const lo = kit.lo[k], hi = kit.hi[k];
-    const first = Math.floor(lo / FRAME), last = Math.min(count, Math.ceil(hi / FRAME) + 1);
-    out.push({
+  return kit.names.map((name, k) => {
+    if (!name) return { empty: true };
+    const first = Math.floor(kit.starts[k] / FRAME), last = Math.min(count, Math.ceil(kit.ends[k] / FRAME) + 1);
+    return {
       frames: kit.frames.slice(first * FRAME_BYTES, last * FRAME_BYTES),
-      length: hi - first * FRAME,
-      offset: lo - first * FRAME, /* where it starts in its first frame: 0 in kits made here */
-      names: kit.names.slice(k, k + n),
-      cuts: kit.starts.slice(k + 1, k + n).map((s) => s - first * FRAME),
-    });
-    k += n;
-  }
-  return out;
+      length: kit.ends[k] - first * FRAME,
+      offset: kit.starts[k] - first * FRAME,
+      name,
+    };
+  });
 }
 
 /* A silent frame, as encodeRecording makes it: for the empty keys to point at. */
@@ -582,23 +564,6 @@ export function nameBytes(name) {
   let n = Math.min(b.length, KIT_NAME - 1);
   while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--;
   return b.subarray(0, n);
-}
-
-/* The names of the keys a recording called title covers: itself on one key, numbered on more, cut
- * short to leave room for the number. */
-export function keyNames(title, keys) {
-  if (keys === 1) return [title];
-  return Array.from({ length: keys }, (_, z) => {
-    const number = ` ${z + 1}`;
-    let short = title;
-    while (new TextEncoder().encode(short + number).length > KIT_NAME - 1) short = short.slice(0, -1);
-    return short.trimEnd() + number;
-  });
-}
-
-/* And the title back from them. */
-export function titleOf(names) {
-  return names.length > 1 ? names[0].replace(/ 1$/, "") : names[0];
 }
 
 /* CRC-32, as zlib's crc32() and kit.h's kit_crc32(). */

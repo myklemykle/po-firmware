@@ -56,17 +56,12 @@ function loadWav(file) {
 
 function kitRecordings() {
   const { recordings } = JSON.parse(fs.readFileSync(path.join(SAMPLES, "kit.json"), "utf8"));
-  return recordings.map(({ file, cuts = [], keep }) => {
+  if (recordings.length !== celp.KIT_SOUNDS) throw new Error(`kit.json has ${recordings.length} recordings, not one for each key`);
+  return recordings.map(({ file, keep }) => {
     const { x, rate } = loadWav(path.join(SAMPLES, file));
     const [begin, end] = keep || [0, x.length];
-    const base = file.replace(/\.[^.]*$/, "");
     const prepared = celp.prepare(x.subarray(begin, end), rate);
-    return {
-      x: prepared,
-      length: prepared.length,
-      names: celp.keyNames(base, cuts.length + 1),
-      cuts: cuts.map((c) => celp.rint((c - begin) * celp.RATE / rate)),
-    };
+    return { x: prepared, length: prepared.length, name: file.replace(/\.[^.]*$/, "") };
   });
 }
 
@@ -128,18 +123,14 @@ function main() {
   const recordings = kitRecordings();
   for (const r of recordings) {
     r.frames = celp.encodeRecording(r.x);
-    process.stderr.write(`  ${r.names[0]}: ${r.frames.length / FRAME_BYTES} frames\n`);
+    process.stderr.write(`  ${r.name}: ${r.frames.length / FRAME_BYTES} frames\n`);
   }
   const clips = clipTimeline();
   const clipCode = celp.encode(clips.x, progress("clips"));
   const { image, id, layout } = celp.assembleKit(recordings);
   const kitFrames = image.subarray(celp.KIT_HEADER);
   const kitX = new Float64Array(kitFrames.length / FRAME_BYTES * FRAME); /* what went in, where it went */
-  let key = 0;
-  for (const r of recordings) {
-    r.x.forEach((v, n) => { kitX[layout.lo[key] + n] = v * celp.PEAK; });
-    key += r.names.length;
-  }
+  recordings.forEach((r, k) => r.x.forEach((v, n) => { kitX[layout.lo[k] + n] = v * celp.PEAK; }));
   const kitY = celp.decode(kitFrames), clipY = celp.decode(clipCode.frames);
   let peak = 0;
   for (const y of [kitY, clipY]) for (const v of y) peak = Math.max(peak, Math.abs(v));

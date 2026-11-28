@@ -12,7 +12,7 @@
  *   14      2     frames
  *   16      64    start[16]: where each sound starts, in 8kHz samples along the timeline
  *   80      64    end[16]
- *   144     64    group_lo[16]: how far its trims can reach (its recording, in the built-in kit)
+ *   144     64    group_lo[16]: how far its trims can reach (its whole recording)
  *   208     64    group_hi[16]
  *   272     384   name[16][24]: for the dashboard, NUL-padded UTF-8
  *   656     26n   frames: celp_frame_t, k[10] (int8) then four of lag (u8), gains (u8), code (u16)

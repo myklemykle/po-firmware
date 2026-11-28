@@ -1,8 +1,9 @@
 {
-  "about": "futel's built-in B kit, for tools/celp_kit.mjs: recordings in this folder, end to end on keys 1-16. A recording with cuts spans several keys (one more than its cuts, which are in its own samples); keep is the part of it to use, in its own samples. Each key's trims reach across its whole recording.",
+  "about": "futel's built-in B kit, for tools/celp_kit.mjs: recordings in this folder, one on each of keys 1-16, in order. keep is the part of one to use, in its own samples.",
   "recordings": [
     { "file": "welcome to futel.wav" },
-    { "file": "if youd like to make a call.wav", "cuts": [77649] },
+    { "file": "if youd like to make a call.wav" },
+    { "file": "please hang up and try again.wav" },
     { "file": "you are too late.wav", "keep": [9956, 43371], "note": "without the lead-in silence or the click at the end" },
     { "file": "we're sorry.wav" },
     { "file": "your call did not go through.wav" },
