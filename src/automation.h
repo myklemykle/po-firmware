@@ -13,6 +13,10 @@
 #define AUTO_PARAMS 2 /* per instrument */
 #define AUTO_INSTRUMENTS 2
 #define AUTO_KINDS (AUTO_PARAMS * AUTO_INSTRUMENTS) /* what a lane holds: param + AUTO_PARAMS * instrument */
+/* And kinds after those, read only as notes start, so not indexed: found by looking through the
+ * lanes, which is slower but takes no RAM. */
+#define AUTO_KIND_B_LENGTH AUTO_KINDS /* instrument 1's note lengths, live recorded */
+#define AUTO_ALL_KINDS (AUTO_KINDS + 1)
 
 void automation_load(void);
 int automation_changed(void);

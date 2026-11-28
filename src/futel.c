@@ -462,10 +462,13 @@ static void animate_voice(voice_t *v, int snap)
   }
 }
 
-/* What a length of 0 means: half a step on A, a drum's whole region on B (at half rate). */
+/* What a length of 0 means: half a step on A, a sound's whole region on B (at speed 1), in output
+ * samples. */
 static uint32_t length_base(int inst, int s)
 {
-  return inst == INSTRUMENT_DRUMS ? (region_end[s] - region_start[s]) * 2 : tone_samples;
+  return inst == INSTRUMENT_DRUMS
+             ? (uint32_t)(((uint64_t)(region_end[s] - region_start[s]) << 16) / kit_step[s])
+             : tone_samples;
 }
 
 /* Note length for a value of -127 to 127: the base times 2^(4 * value / 127). On B anything
@@ -1106,8 +1109,11 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
       __disable_irq();
     }
   }
-  if (held || plain || inst == INSTRUMENT_DRUMS) {
-    v->samples_left = HELD_FOREVER; /* a drum ends with its region */
+  if (held || plain) {
+    v->samples_left = HELD_FOREVER;
+  } else if (inst == INSTRUMENT_DRUMS) { /* its region, or as long as it was held live recording */
+    int value = automation_value(sides[inst].pattern, s, AUTO_KIND_B_LENGTH, step * AUTO_POINTS_PER_STEP, 0, 0);
+    v->samples_left = value < 0 ? length_samples(value, inst, s) : HELD_FOREVER;
   } else {
     int fraction;
     int point = position(&fraction);
@@ -1784,12 +1790,13 @@ static void record_live_release(int key)
     return;
   }
   live_held &= (uint16_t)~(1U << key);
-  if (instrument != INSTRUMENT_TONES) {
-    return; /* B has no length: a drum plays its whole region */
-  }
   int value = length_value(sample_clock - live_note[key].pressed_at, instrument, key);
-  if (automation_write(live_note[key].pattern, key, KIND(PARAM_LENGTH, instrument),
-                       live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
+  int kind = KIND(PARAM_LENGTH, instrument);
+  if (instrument == INSTRUMENT_DRUMS) { /* B: 0 and over are the whole region, whatever the speed */
+    kind = AUTO_KIND_B_LENGTH;
+    value = value < 0 ? value : 0;
+  }
+  if (automation_write(live_note[key].pattern, key, kind, live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
     show_message(962);
   } else {
     show_message(length_percent(value, instrument, key));
@@ -1887,6 +1894,11 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   } else if (write_mode) {
     patterns[cur.pattern][key] ^= 1U << sound;
     if (patterns[cur.pattern][key] & (1U << sound)) {
+      /* on B, a note set by hand plays its whole region, whatever was live recorded there */
+      if (instrument == INSTRUMENT_DRUMS &&
+          automation_value(cur.pattern, sound, AUTO_KIND_B_LENGTH, key * AUTO_POINTS_PER_STEP, 0, 0)) {
+        automation_write(cur.pattern, sound, AUTO_KIND_B_LENGTH, key * AUTO_POINTS_PER_STEP, 0);
+      }
       trigger(sound);
     }
   } else {
