@@ -2196,21 +2196,24 @@ static void record_knob_disarm(void)
   }
 }
 
-/* Sounds of an instrument with a note sounding now. */
-static uint16_t sounding(int inst)
+/* Sounds of an instrument with a note sounding now, by the pattern each started in, whose
+ * recorded moves it plays (and so whose a knob records onto). */
+static void sounding(int inst, uint16_t by_pattern[PATTERNS])
 {
-  uint16_t sounds = 0;
-
+  for (int p = 0; p < PATTERNS; p++) {
+    by_pattern[p] = 0;
+  }
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
     if (v->instrument == inst && !v->plain && v->sound >= 0 && (v->samples_left > 0 || v->amp > 0)) {
-      sounds |= (uint16_t)(1U << v->sound);
+      by_pattern[v->pattern] |= (uint16_t)(1U << v->sound);
     }
   }
-  return sounds;
 }
 
-static void record_knob(int param, int knob, uint16_t sounds, int holding_write, int *write_used)
+/* sounds: by pattern, or 0 for the current pattern's `sounds` */
+static void record_knob(int param, int knob, uint16_t sounds, const uint16_t *by_pattern,
+                        int holding_write, int *write_used)
 {
   int *active_ms = knob_active_ms;
   int fraction, point;
@@ -2252,20 +2255,24 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   last_point[param] = point;
 
   int full = 0;
-  for (int s = 0; s < SOUNDS; s++) {
-    if (sounds & (1U << s)) {
+  for (int p = 0; p < PATTERNS; p++) {
+    uint16_t these = by_pattern ? by_pattern[p] : (p == this_pattern ? sounds : 0);
+    for (int s = 0; these && s < SOUNDS; s++) {
+      if (!(these & (1U << s))) {
+        continue;
+      }
       recording_value[instrument][s][param] = (int8_t)value;
       recording_on[instrument][s][param] = 1;
       /* Through the point ahead too, which the sound is already blending toward: the next
        * reading writes from there on anyway. */
       for (int i = 0; i <= count; i++) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
+        full |= automation_write(p, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
       }
       /* Length is read as a note starts, which the cursor has passed by the time the knob is
        * read: set it at this step's start, and on the note sounding now. */
       if (param == PARAM_LENGTH && instrument == INSTRUMENT_TONES) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), step_start, value);
-        if (on_step & (1U << s)) {
+        full |= automation_write(p, s, KIND(param, instrument), step_start, value);
+        if (p == this_pattern && (on_step & (1U << s))) {
           retime_voice(s, value);
         }
       }
@@ -2953,7 +2960,7 @@ int main(void)
             }
           }
           if (tweak_records) {
-            record_knob(k, value, (uint16_t)numbers, 1, &write_used);
+            record_knob(k, value, (uint16_t)numbers, 0, 1, &write_used);
           } else {
             show_message(deviation < 0 ? -deviation : deviation);
           }
@@ -2972,12 +2979,16 @@ int main(void)
       static int record_ms;
       if (++record_ms >= KNOB_MS) {
         int holding = (keys & KEY_WRITE) != 0;
-        uint16_t sounds = holding ? sounding(instrument) : (uint16_t)(1U << sound);
+        uint16_t by_pattern[PATTERNS];
+        if (holding) {
+          sounding(instrument, by_pattern);
+        }
+        uint16_t sounds = (uint16_t)(1U << sound);
         record_ms = 0;
         /* Filtered: single readings jump past KNOB_NOISE every second or two, and further as
          * notes start, which would stamp a resting knob's position into the pattern. */
-        record_knob(0, knob_filtered(0), sounds, holding, &write_used);
-        record_knob(1, knob_filtered(1), sounds, holding, &write_used);
+        record_knob(0, knob_filtered(0), sounds, holding ? by_pattern : 0, holding, &write_used);
+        record_knob(1, knob_filtered(1), sounds, holding ? by_pattern : 0, holding, &write_used);
       }
     } else if (!tweak_records) {
       record_knob_disarm();
