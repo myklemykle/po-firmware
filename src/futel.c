@@ -324,6 +324,30 @@ static volatile int supply_mv;
 /* The talking clock: a list of words that audio_render plays in turn, then the beep, timed so the
  * beep falls on the time announced. talk_start fills it in and sets active last; audio_render
  * clears active when the beep is done. */
+/* B's compressor, which the talking clock's words go through too: so speech, which comes and goes,
+ * can stand up to A's steady tones. The level follows the peaks (at once up, slowly down) and the
+ * gain brings them toward B_COMP_TARGET, by up to B_COMP_BOOST, and down for anything above. A
+ * sample at 8kHz, at a drum voice's level. */
+#define B_COMP_TARGET 16384 /* half full scale: B's peaks are brought toward it */
+#define B_COMP_BOOST (4096 * 2) /* Q12: at most 6dB up: more lifts an S after a gap nearly to
+                                    the vowels, buzzing */
+#define B_COMP_RELEASE 10    /* and falls 1/1024 a sample: about 130ms */
+typedef struct {
+  int32_t env, gain; /* gain Q12 */
+} comp_t;
+
+static inline int32_t compress(comp_t *c, int32_t x)
+{
+  int32_t ax = x < 0 ? -x : x;
+  c->env = ax > c->env ? ax : c->env - (c->env >> B_COMP_RELEASE) - (c->env > 0);
+  int32_t want = c->env > B_COMP_TARGET / (B_COMP_BOOST / 4096) ? (int32_t)(((uint32_t)B_COMP_TARGET << 12) / (uint32_t)c->env) /* 32 bits: one udiv */
+                                                                : B_COMP_BOOST;
+  /* down at once, so nothing gets past the target (a tone ringing in a formant under effect
+   * 14 jumps faster than any attack), and up gently */
+  c->gain = want < c->gain ? want : c->gain + ((want - c->gain) >> 8);
+  return (int32_t)(((int64_t)x * c->gain) >> 12);
+}
+
 #define TALK_WORDS 12
 /* The longest a pause between words stretches to; past that, the words slow down. */
 #define TALK_GAP_MAX_MS 800
@@ -346,6 +370,7 @@ static struct {
   int playing;                 /* a word is under way */
   celp_voice_t word_clip;
   celp_up_t up;                /* its 8kHz to the output rate */
+  comp_t comp;                 /* B's compressor, its own */
   uint32_t pos;                /* where we are in the word, in Q16 source samples */
   uint32_t at;                 /* the time announced, in seconds since midnight */
 } talk;
@@ -597,16 +622,17 @@ static int32_t talk_render(void)
       int32_t piece = (int32_t)((celp_clip_from[word] + (talk.pos >> 16)) / CELP_SUB);
       celp_advance(&talk.word_clip, celp_clip_frames, CELP_CLIP_FRAMES, piece, piece + 1, 0, &plain_fx);
     }
-    celp_up_push(&talk.up, celp_sample(&talk.word_clip, 0, 0));
+    /* Q12 to 16 bits, to a drum voice's level, and compressed as B is */
+    celp_up_push(&talk.up, compress(&talk.comp, (celp_sample(&talk.word_clip, 0, 0) * 8) >> TALK_SHIFT));
   }
-  int32_t out = celp_up_at(&talk.up, talk.up.clock) * 8; /* Q12 to 16 bits */
+  int32_t out = celp_up_at(&talk.up, talk.up.clock);
   talk.pos += talk.step;
   if ((talk.pos >> 16) + 1 >= tv_samples[word]) {
     talk.playing = 0;
     talk.wait = talk.gap[talk.next];
     talk.next++;
   }
-  return out >> TALK_SHIFT;
+  return out;
 }
 
 /* For a debugger: CPU cycles spent rendering, by kind, since reset (or since zeroed), and how
@@ -626,10 +652,6 @@ volatile struct {
   uint32_t warps_left;
 } worst_block;
 
-#define B_COMP_TARGET 16384 /* half full scale: B's peaks are brought toward it */
-#define B_COMP_BOOST (4096 * 2) /* Q12: at most 6dB up: more lifts an S after a gap nearly to
-                                    the vowels, buzzing */
-#define B_COMP_RELEASE 10    /* and falls 1/1024 a sample: about 130ms */
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
  * depends on its speed and formants. 0 once it's fading out. */
@@ -1051,19 +1073,9 @@ void audio_render_block(int16_t *out, int n)
     render_profile.samples[0] += n;
     t1 = t2;
   }
-  /* B's compressor: so speech, which comes and goes, can stand up to A's steady tones. The
-   * bus's level follows its peaks (at once up, slowly down) and its gain brings them toward
-   * B_COMP_TARGET, by up to B_COMP_BOOST, and down for anything above. */
-  static int32_t comp_env, comp_gain = 4096;
+  static comp_t b_comp = { 0, 4096 };
   for (int j = 0; j < steps; j++) {
-    int32_t x = bus[j], ax = x < 0 ? -x : x;
-    comp_env = ax > comp_env ? ax : comp_env - (comp_env >> B_COMP_RELEASE) - (comp_env > 0);
-    int32_t want = comp_env > B_COMP_TARGET / (B_COMP_BOOST / 4096) ? (int32_t)(((uint32_t)B_COMP_TARGET << 12) / (uint32_t)comp_env) /* 32 bits: one udiv */
-                                                                  : B_COMP_BOOST;
-    /* down at once, so nothing gets past the target (a tone ringing in a formant under effect
-     * 14 jumps faster than any attack), and up gently */
-    comp_gain = want < comp_gain ? want : comp_gain + ((want - comp_gain) >> 8);
-    bus[j] = (int32_t)(((int64_t)x * comp_gain) >> 12);
+    bus[j] = compress(&b_comp, bus[j]);
   }
   celp_clock += (uint32_t)steps;
   int32_t *drums = part[INSTRUMENT_DRUMS];
@@ -1792,6 +1804,7 @@ static void talk_start(void)
   talk.next = 0;
   talk.playing = 0;
   talk.wait = 0;
+  talk.comp = (comp_t){ 0, 4096 };
   __asm volatile("" ::: "memory"); /* all that before audio_render sees active */
   talk.active = 1;
 }
