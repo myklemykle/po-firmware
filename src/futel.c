@@ -752,8 +752,9 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
  * C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F), in the kind of scale last picked; 13-15 pick the kind,
  * major, pentatonic or blues, in the key last picked. Played with FX, the scale holds until FX +
  * 16; on A's effects track, it's for those steps. Key and kind start as C major and stay picked.
- * Each tone moves to the nearest note of the scale that no older tone has (so the low and high of a
- * pair, and chords, land on separate notes), and back when it stops. B's talkboxes play the scale
+ * Each tone moves to the nearest note of the scale; when an older tone has that, to the same note
+ * an octave or more away, the nearer side first (so the low and high of a pair, and chords, never
+ * land on each other), anywhere in the audible range; and back when it stops. B's talkboxes play the scale
  * last picked. */
 static volatile int8_t scale_key, scale_kind; /* the scale last picked: C major to start */
 static volatile int8_t scale_latched; /* FX + 1-15 on A quantize until FX + 16 */
@@ -762,6 +763,8 @@ static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9
 /* By semitone above the root: major 0 2 4 5 7 9 11, pentatonic 0 2 4 7 9, blues 0 2 3 4 7 9 (a
  * major key's: the same notes as its relative minor's blues scale) */
 static const uint16_t scale_kinds[3] = { 0xab5, 0x295, 0x29d };
+#define NOTE_LOWEST 16  /* E0, 21Hz: the scales run through the audible range */
+#define NOTE_HIGHEST 135 /* D#10, 19.9kHz */
 #define GLIDE_SHIFT 0 /* 0 moves at once; n goes 1/2^n of the way a block (1.4ms) */
 /* The DTMF pairs' pitches, low then high, in Q16 MIDI notes (69 is A440) */
 static const int32_t dtmf_low_note[4] = { 5043904, 5156914, 5271729, 5384457 };
@@ -825,7 +828,7 @@ static void quantize_tones(void)
     }
     order[j] = i;
   }
-  uint32_t taken[4] = { 0 }; /* MIDI notes */
+  uint32_t taken[5] = { 0 }; /* MIDI notes, to NOTE_HIGHEST */
   for (int o = 0; o < count; o++) {
     voice_t *v = &voices[order[o]];
     /* the pitch knob's bend (its smoothed value, 256 a step of 127 to the octave), Q16 semitones */
@@ -834,10 +837,31 @@ static void quantize_tones(void)
       int32_t want = 0;
       if (root >= 0) {
         int32_t note = (t ? dtmf_high_note[v->sound % 4] : dtmf_low_note[v->sound / 4]) + bend;
-        int lo = note >> 16, hi = lo + 1, pick = -1;
-        for (int tries = 0; tries < 24 && pick < 0; tries++) { /* outward from the tone */
+        /* the scale's nearest note, then if a tone has it, the same note an octave away, the
+         * nearer side first, and on through the audible range; failing all those, the nearest
+         * other note of the scale that's free */
+        int lo = note >> 16, hi = lo + 1, near = -1, pick = -1;
+        for (int tries = 0; tries < 24 && near < 0; tries++) {
           int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
-          if (n >= 0 && n < 128 && ((scale >> ((n - root + 12) % 12)) & 1) &&
+          if (n >= NOTE_LOWEST && n <= NOTE_HIGHEST && ((scale >> ((n - root + 12) % 12)) & 1)) {
+            near = n;
+          }
+        }
+        for (int down = near, up = near + 12; near >= 0 && pick < 0 && (down >= NOTE_LOWEST || up <= NOTE_HIGHEST);) {
+          int n = down >= NOTE_LOWEST && (up > NOTE_HIGHEST || note - (down << 16) <= (up << 16) - note) ? down : up;
+          if (n == down) {
+            down -= 12;
+          } else {
+            up += 12;
+          }
+          if (!(taken[n >> 5] & (1U << (n & 31)))) {
+            pick = n;
+          }
+        }
+        lo = note >> 16, hi = lo + 1;
+        for (int tries = 0; tries < 48 && pick < 0; tries++) {
+          int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (n >= NOTE_LOWEST && n <= NOTE_HIGHEST && ((scale >> ((n - root + 12) % 12)) & 1) &&
               !(taken[n >> 5] & (1U << (n & 31)))) {
             pick = n;
           }
