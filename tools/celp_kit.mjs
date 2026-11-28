@@ -9,9 +9,10 @@
  *   node tools/celp_kit.mjs --ref out.f32   also write the float decode of the kit and then the
  *                                           clips, for tools/celp_render.c's check of celp.h
  *
- * The kit is samples/kit.json's recordings, the clock's words are time_voice.py's clips: each is a
- * timeline of its own, encoded on its own, and celp_clip_from[] says where on its timeline each
- * clip begins (on a frame, with a silent frame before the next); time_voice.h has their lengths.
+ * The kit is samples/kit.json's recordings, each encoded on its own as the dashboard does
+ * (celp_encoder.mjs's encodeRecording and assembleKit). The clock's words are time_voice.py's clips,
+ * on a timeline of their own, and celp_clip_from[] says where on it each clip begins (on a frame,
+ * with a silent frame before the next); time_voice.h has their lengths.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -59,8 +60,10 @@ function kitRecordings() {
     const { x, rate } = loadWav(path.join(SAMPLES, file));
     const [begin, end] = keep || [0, x.length];
     const base = file.replace(/\.[^.]*$/, "");
+    const prepared = celp.prepare(x.subarray(begin, end), rate);
     return {
-      x: celp.prepare(x.subarray(begin, end), rate),
+      x: prepared,
+      length: prepared.length,
       names: cuts.length ? [...cuts, 0].map((_, z) => `${base} ${z + 1}`) : [base],
       cuts: cuts.map((c) => celp.rint((c - begin) * celp.RATE / rate)),
     };
@@ -122,14 +125,25 @@ function frameLines(frames) {
 }
 
 function main() {
-  const kit = celp.kitTimeline(kitRecordings());
+  const recordings = kitRecordings();
+  for (const r of recordings) {
+    r.frames = celp.encodeRecording(r.x);
+    process.stderr.write(`  ${r.names[0]}: ${r.frames.length / FRAME_BYTES} frames\n`);
+  }
   const clips = clipTimeline();
-  const kitCode = celp.encode(kit.x, progress("kit"));
   const clipCode = celp.encode(clips.x, progress("clips"));
-  const kitY = celp.decode(kitCode), clipY = celp.decode(clipCode);
+  const { image, id, layout } = celp.assembleKit(recordings);
+  const kitFrames = image.subarray(celp.KIT_HEADER);
+  const kitX = new Float64Array(kitFrames.length / FRAME_BYTES * FRAME); /* what went in, where it went */
+  let key = 0;
+  for (const r of recordings) {
+    r.x.forEach((v, n) => { kitX[layout.lo[key] + n] = v * celp.PEAK; });
+    key += r.names.length;
+  }
+  const kitY = celp.decode(kitFrames), clipY = celp.decode(clipCode.frames);
   let peak = 0;
   for (const y of [kitY, clipY]) for (const v of y) peak = Math.max(peak, Math.abs(v));
-  process.stderr.write(`speech peak ${peak.toFixed(2)}, SNR ${snr(kit.x, kitY).toFixed(1)}dB the kit, ` +
+  process.stderr.write(`speech peak ${peak.toFixed(2)}, SNR ${snr(kitX, kitY).toFixed(1)}dB the kit, ` +
                        `${snr(clips.x, clipY).toFixed(1)}dB the clips\n`);
   if (option("--ref")) {
     const ref = new Float32Array(kitY.length + clipY.length);
@@ -137,11 +151,10 @@ function main() {
     ref.set(clipY, kitY.length);
     fs.writeFileSync(option("--ref"), Buffer.from(ref.buffer));
   }
-  const { image, id } = celp.kitImage(kitCode.frames, kit.layout);
   if (option("--bin")) fs.writeFileSync(option("--bin"), image);
   const view = new DataView(image.buffer);
-  const kitFrames = kitCode.frames.length / FRAME_BYTES, clipFrames = clipCode.frames.length / FRAME_BYTES;
-  const { names, starts, ends, lo, hi } = kit.layout;
+  const kitCount = kitFrames.length / FRAME_BYTES, clipCount = clipCode.frames.length / FRAME_BYTES;
+  const { names, starts, ends, lo, hi } = layout;
   const cName = (n) => `"${new TextDecoder().decode(celp.nameBytes(n)).replace(/["\\]/g, "\\$&")}"`;
   const hex = (v, w) => "0x" + v.toString(16).padStart(w, "0") + "U";
 
@@ -150,7 +163,7 @@ function main() {
     " * (celp.h, kit.h), and the codec's tables (tools/celp_encoder.mjs). */",
     '#include "celp.h"',
     '#include "kit.h"',
-    `#define CELP_CLIP_FRAMES ${clipFrames}`,
+    `#define CELP_CLIP_FRAMES ${clipCount}`,
     `#define CELP_CLIPS ${clips.from.length} /* time_voice.h's */`,
     "static const uint32_t celp_clip_from[CELP_CLIPS] = {",
     `  ${clips.from.join(", ")},`,
@@ -176,19 +189,19 @@ function main() {
     `/* The kit futel plays without one in its flash area: ${names.join(", ")} */`,
     "static const struct {",
     "  kit_header_t h;",
-    `  celp_frame_t f[${kitFrames}];`,
+    `  celp_frame_t f[${kitCount}];`,
     "} celp_default_kit = {",
-    `  { KIT_MAGIC, ${image.length}, ${hex(view.getUint32(8, true), 8)}, ${hex(id, 4)}, ${kitFrames},`,
+    `  { KIT_MAGIC, ${image.length}, ${hex(view.getUint32(8, true), 8)}, ${hex(id, 4)}, ${kitCount},`,
     ...[starts, ends, lo, hi].map((a) => `    { ${a.join(", ")} },`),
     `    { ${names.map(cName).join(", ")} } },`,
     "  {",
-    ...frameLines(kitCode.frames).map((l) => "  " + l),
+    ...frameLines(kitFrames).map((l) => "  " + l),
     "  }",
     "};",
   );
   fs.writeFileSync(OUT, lines.join("\n") + "\n");
-  process.stderr.write(`kit: ${kitFrames} frames, ${(kit.x.length / celp.RATE).toFixed(1)}s, ${image.length} bytes ` +
-                       `of the kit area's ${celp.KIT_AREA_BYTES}; clips: ${clipFrames} frames, ` +
+  process.stderr.write(`kit: ${kitCount} frames, ${(kitCount * FRAME / celp.RATE).toFixed(1)}s, ${image.length} bytes ` +
+                       `of the kit area's ${celp.KIT_AREA_BYTES}; clips: ${clipCount} frames, ` +
                        `${(clips.x.length / celp.RATE).toFixed(1)}s\n`);
 }
 

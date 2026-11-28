@@ -4,11 +4,11 @@
  * the firmware's built-in kit and the talking clock's words, and the dashboard runs it in the
  * browser on people's own samples. It has no dependencies and touches nothing outside itself.
  *
- *   import { encode, kitImage, prepare } from "./celp_encoder.mjs";
+ *   import { prepare, encodeRecording, assembleKit } from "./celp_encoder.mjs";
  *   const x = prepare(samples, rate);          // one recording: to 8kHz, peak-normalized, faded out
- *   const { x, layout } = kitTimeline([{ x, names, cuts }, ...]); // the 16 keys, end to end
- *   const { frames } = encode(x);              // 26-byte frames, as celp.h plays them
- *   const { image } = kitImage(frames, layout); // the header and frames for the PO's kit area
+ *   const frames = encodeRecording(x);         // its 26-byte frames, as celp.h plays them
+ *   const { image } = assembleKit([{ frames, length: x.length, names: ["hello"] }, ...]);
+ *                                              // the 16 keys: the PO's kit area's header and frames
  *
  * Each 20ms frame has ten reflection coefficients (the vocal tract, found by the autocorrelation
  * method on the plain signal) and four 5ms pieces. Each piece is found by analysis-by-synthesis,
@@ -284,7 +284,7 @@ function excitation(hist, lag, gi, ci, sign, mi, e) {
 }
 
 /* Speech (floats, at most PEAK, a whole number of frames) to frames. progress(done, total), if
- * given, is called now and then. Returns { frames: Uint8Array of FRAME_BYTES each, pieces, kq }. */
+ * given, is called now and then. Returns { frames: Uint8Array of FRAME_BYTES each }. */
 export function encode(x, progress) {
   if (x.length % FRAME) throw new Error("encode wants a whole number of frames");
   const kq = analyse(x);
@@ -302,7 +302,6 @@ export function encode(x, progress) {
   const sw = new Float64Array(SUB), t = new Float64Array(SUB), h = new Float64Array(SUB);
   const v = new Float64Array(SUB), y = new Float64Array(SUB), best = new Float64Array(SUB);
   const e = new Int32Array(SUB), ef = new Float64Array(SUB);
-  const choices = new Int32Array(pieces * 5);
 
   /* out = the filter b(z)/a(z) over input, given its past inputs and outputs (newest first),
    * which it then updates */
@@ -398,7 +397,6 @@ export function encode(x, progress) {
     for (let n = 0; n < SUB; n++) ef[n] = e[n] / 32768;
     filter(null, ag, ef, null, wsyn, y);
     shift(wsyn, y);
-    choices.set([LAG_MIN + bj, gi, ci, sign, mi], idx * 5);
 
     const f = Math.floor(idx / SUBS), s = idx % SUBS, o = f * FRAME_BYTES + ORDER + s * 4;
     out[o] = LAG_MIN + bj;
@@ -412,12 +410,21 @@ export function encode(x, progress) {
     for (let i = 0; i < ORDER; i++) out[f * FRAME_BYTES + i] = kq[f * ORDER + i] & 0xff;
   }
   if (progress) progress(pieces, pieces);
-  return { frames: out, choices, kq };
+  return { frames: out };
 }
 
-/* The float model of celp.h's plain decode (no postfilter), from encode's result: the speech. */
-export function decode({ choices, kq }) {
-  const frames = kq.length / ORDER, pieces = frames * SUBS;
+/* The float model of celp.h's plain decode (no postfilter) of frames: the speech. */
+export function decode(bytes) {
+  const frames = bytes.length / FRAME_BYTES;
+  const kq = new Int8Array(frames * ORDER), choices = new Int32Array(frames * SUBS * 5);
+  for (let f = 0; f < frames; f++) {
+    for (let i = 0; i < ORDER; i++) kq[f * ORDER + i] = (bytes[f * FRAME_BYTES + i] << 24) >> 24;
+    for (let s = 0; s < SUBS; s++) {
+      const o = f * FRAME_BYTES + ORDER + 4 * s, code = bytes[o + 2] | bytes[o + 3] << 8;
+      choices.set([bytes[o], bytes[o + 1] >> 4, code & 0x1ff, code & 0x8000 ? -1 : 1, bytes[o + 1] & 15], (f * SUBS + s) * 5);
+    }
+  }
+  const pieces = frames * SUBS;
   const hist = new Int32Array(LAG_MAX), e = new Int32Array(SUB);
   const y = new Float64Array(pieces * SUB), past = new Float64Array(ORDER);
   const kq15 = new Int32Array(ORDER), kf = new Float64Array(ORDER), a = new Float64Array(ORDER + 1);
@@ -474,34 +481,97 @@ export function prepare(x, rate) {
   return x;
 }
 
-/* Recordings end to end: the timeline to encode (at PEAK, padded to whole frames and a silent one
- * after) and the kit's layout. Each recording is { x: prepare()'s, names: one for each key it
- * covers, cuts: where one key ends and the next starts, one fewer than its names, in its 8kHz
- * samples }; between them they cover the 16 keys, in order. Each key can be trimmed across its
- * whole recording. */
-export function kitTimeline(recordings) {
+/* One recording, prepare()'d, as the kit holds it: at PEAK, padded to whole frames, then a silent
+ * frame so whatever plays past its end is quiet. Each is encoded on its own, starting from silence,
+ * so a kit's recordings can be rearranged, and kept when others change, without encoding them
+ * again. Returns its frames. */
+export function encodeRecording(x, progress) {
+  const frames = Math.ceil(x.length / FRAME) + 1;
+  const padded = new Float64Array(frames * FRAME);
+  for (let i = 0; i < x.length; i++) padded[i] = x[i] * PEAK;
+  return encode(padded, progress).frames;
+}
+
+/* A kit from recordings, in key order: { frames (encodeRecording's), length (its samples, before
+ * the padding), names (one for each key it covers), cuts (where one key ends and the next starts,
+ * in its samples: one fewer than its names), and offset (where in its first frame it starts, if not
+ * at 0: splitKit's, for kits made otherwise) }, or { empty: true } for a key with nothing on it.
+ * Between them they cover the 16 keys. Each key can be trimmed across its whole recording.
+ * Returns kitImage's { image, id } and the layout. */
+export function assembleKit(recordings) {
   const layout = { names: [], starts: [], ends: [], lo: [], hi: [] };
-  let at = 0;
+  const blocks = [];
+  let at = 0; /* in frames */
+  let silent = null; /* where the empty keys point: one silent frame, after everything else */
+  const empties = [];
   for (const r of recordings) {
+    if (r.empty) {
+      empties.push(layout.names.length);
+      for (const f of ["names", "starts", "ends", "lo", "hi"]) layout[f].push(f === "names" ? "" : 0);
+      continue;
+    }
     const cuts = r.cuts || [];
     if (r.names.length !== cuts.length + 1) throw new Error("a recording has one more key than cuts");
-    const edges = [at, ...cuts.map((c) => at + c), at + r.x.length];
+    const base = at * FRAME, lo = base + (r.offset || 0), edges = [lo, ...cuts.map((c) => base + c), base + r.length];
+    if (r.length > r.frames.length / FRAME_BYTES * FRAME) throw new Error("a recording is longer than its frames");
     r.names.forEach((name, z) => {
       if (!(edges[z] < edges[z + 1])) throw new Error(`${name}: empty, or its cuts out of order`);
       layout.names.push(name);
       layout.starts.push(edges[z]);
       layout.ends.push(edges[z + 1]);
-      layout.lo.push(at);
-      layout.hi.push(at + r.x.length);
+      layout.lo.push(lo);
+      layout.hi.push(base + r.length);
     });
-    at += r.x.length;
+    blocks.push(r.frames);
+    at += r.frames.length / FRAME_BYTES;
   }
   if (layout.names.length !== KIT_SOUNDS) throw new Error(`a kit has ${KIT_SOUNDS} keys, not ${layout.names.length}`);
-  const x = new Float64Array(at + (((-at % FRAME) + FRAME) % FRAME) + FRAME);
+  if (empties.length) {
+    silent = SILENT_FRAMES;
+    for (const k of empties) {
+      layout.starts[k] = layout.lo[k] = at * FRAME;
+      layout.ends[k] = layout.hi[k] = at * FRAME + FRAME;
+    }
+    blocks.push(silent);
+  }
+  const frames = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
   let o = 0;
-  for (const r of recordings) for (const v of r.x) x[o++] = v * PEAK;
-  return { x, layout };
+  for (const b of blocks) {
+    frames.set(b, o);
+    o += b.length;
+  }
+  return { ...kitImage(frames, layout), layout };
 }
+
+/* The other way: a kit read back (readKit's) as assembleKit's recordings. A run of keys sharing
+ * one recording (the same lo and hi) is one recording; a key with no name is empty. */
+export function splitKit(kit) {
+  const out = [];
+  const count = kit.frames.length / FRAME_BYTES;
+  for (let k = 0; k < KIT_SOUNDS; ) {
+    if (!kit.names[k]) {
+      out.push({ empty: true });
+      k++;
+      continue;
+    }
+    let n = 1;
+    while (k + n < KIT_SOUNDS && kit.names[k + n] && kit.lo[k + n] === kit.lo[k] && kit.hi[k + n] === kit.hi[k]) n++;
+    const lo = kit.lo[k], hi = kit.hi[k];
+    const first = Math.floor(lo / FRAME), last = Math.min(count, Math.ceil(hi / FRAME) + 1);
+    out.push({
+      frames: kit.frames.slice(first * FRAME_BYTES, last * FRAME_BYTES),
+      length: hi - first * FRAME,
+      offset: lo - first * FRAME, /* where it starts in its first frame: 0 in kits made here */
+      names: kit.names.slice(k, k + n),
+      cuts: kit.starts.slice(k + 1, k + n).map((s) => s - first * FRAME),
+    });
+    k += n;
+  }
+  return out;
+}
+
+/* A silent frame, as encodeRecording makes it: for the empty keys to point at. */
+const SILENT_FRAMES = encode(new Float64Array(FRAME)).frames;
 
 /* How many seconds of sound fit the kit area. */
 export const KIT_SECONDS = Math.floor((KIT_AREA_BYTES - KIT_HEADER) / FRAME_BYTES - 1) * FRAME / RATE;
