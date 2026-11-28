@@ -1805,7 +1805,7 @@ static void show_sync_mode(void)
 }
 
 /* A's scale: its root (a flat as a small b after the letter), then maj, pen or bls, and oFF after
- * those if asked; or just oFF. Its key's and kind's keys flash. */
+ * those if asked, its key's and kind's keys flashing; or, not on, just oFF. */
 static void show_scale(int on, int off_after)
 {
   /* by key, C up: the letter and whether it's flat (C# and F# show as Db and Gb) */
@@ -2924,7 +2924,7 @@ int main(void)
       chain_started = 0;
     }
     if ((pressed & KEY_FX) && instrument == INSTRUMENT_TONES) {
-      show_scale(1, !scale_latched); /* what FX + a number changes */
+      show_scale(scale_latched, 0); /* the scale, or oFF */
     }
     if (released & KEY_FX) {
       live_fx = 0;
