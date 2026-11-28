@@ -1049,25 +1049,24 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
       use = i;
     }
   }
-  for (int i = 0; use < 0 && i < VOICES; i++) {
-    if (voices[i].instrument == inst && !voices[i].preparing &&
-        (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
-      use = i;
+  if (use < 0) {
+    int oldest = -1;
+    for (int i = 0; i < VOICES; i++) {
+      if (voices[i].instrument == inst && !voices[i].preparing &&
+          (oldest < 0 || (int32_t)(voices[i].started_at - voices[oldest].started_at) < 0)) {
+        oldest = i;
+      }
     }
+    use = oldest;
   }
   for (int i = 0; use < 0 && i < VOICES; i++) { /* the side has none: any free one */
     if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
       use = i;
     }
   }
-  for (int i = 0; use < 0 || i < VOICES; i++) {
-    if (i == VOICES) {
-      __enable_irq();
-      return -1; /* every voice being started: can't happen with fewer than VOICES callers */
-    }
-    if (!voices[i].preparing && (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
-      use = i;
-    }
+  if (use < 0) {
+    __enable_irq();
+    return -1; /* every voice taken by the other side's share, or being started */
   }
   voice_t *v = &voices[use];
   v->preparing = 1;
