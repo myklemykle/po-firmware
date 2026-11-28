@@ -216,11 +216,23 @@ SAMPLES = os.path.join(os.path.dirname(__file__), "..", "samples")
 RECORDINGS = [
     # file, first key (from 0), rate to store at, cuts: one fewer than its zones, and optionally
     # the part to keep
-    ("welcome to futel.wav", 0, PHONE, [2421, 5497, 7534]),
-    # if you'd / like / to make / a call / please / hang up / and try / again
-    ("if youd like to make a call.wav", 4, PHONE, [14057, 25301, 41664, 67208, 77649, 95716, 116884]),
-    # you / are / too / late, without the lead-in silence or the click at the end
-    ("you are too late.wav", 12, PHONE, [16602, 24019, 29930], (9956, 43371)),
+    ("welcome to futel.wav", 0, PHONE, []),
+    # if you'd like to make a call / please hang up and try again
+    ("if youd like to make a call.wav", 1, PHONE, [77649]),
+    # without the lead-in silence or the click at the end
+    ("you are too late.wav", 3, PHONE, [], (9956, 43371)),
+    ("we're sorry.wav", 4, PHONE, []),
+    ("your call did not go through.wav", 5, PHONE, []),
+    ("will you please hang up.wav", 6, PHONE, []),
+    ("what is my number.wav", 7, PHONE, []),
+    ("this is a recording.wav", 8, PHONE, []),
+    ("please make a note of it.wav", 9, PHONE, []),
+    ("I read you.wav", 10, PHONE, []),
+    ("In New York City.wav", 11, PHONE, []),
+    ("this mission is too important.wav", 12, PHONE, []),
+    ("bass.wav", 13, PHONE, []),
+    ("groovy_17.wav", 14, PHONE, [], (2100, 25137)),  # without the lead-in silence
+    ("groovy_18.wav", 15, PHONE, []),
 ]
 
 
