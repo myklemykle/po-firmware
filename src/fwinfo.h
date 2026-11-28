@@ -12,7 +12,7 @@
 
 #define FWINFO_ADDR 0x100
 #define FWINFO_MAGIC 0x57464F50UL /* "POFW" as bytes */
-#define FWINFO_LAYOUT 2
+#define FWINFO_LAYOUT 3
 
 typedef struct {
   uint32_t magic;
@@ -25,7 +25,9 @@ typedef struct {
   uint32_t image_bytes;     /* how much of flash, from 0, the image fills */
   uint32_t data_top_bytes;  /* its saved data (patterns etc.) is the top this many bytes of flash */
   uint32_t clock_addr;      /* layout 2: where its fw_clock_t is in RAM, or 0 if it keeps no clock */
-  uint32_t reserved[5];
+  uint32_t kit_addr;        /* layout 3: where its sample kit's flash area is (src/kit.h), and */
+  uint32_t kit_bytes;       /* how big; both 0 if it has none */
+  uint32_t reserved[3];
 } fwinfo_t;
 
 /* Setting an app's clock from outside: write seconds (since midnight), then request =
