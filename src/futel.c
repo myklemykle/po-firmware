@@ -27,8 +27,9 @@
  *                        a scale (side A's, from C major: 9-12 C D E F, 5-8 G A B C), 13 a
  *                        talkbox playing side A, 14 whispers, and 15 freezes the vocal tract for
  *                        320ms at a time. On A, 1-12 quantize the tones to a key (9-12 C G D A,
- *                        5-8 E B F# C#, 1-4 Ab Eb Bb F) and 13-15 to major, pentatonic or blues;
- *                        each holds the other's last choice.
+ *                        5-8 E B F# C#, 1-4 Ab Eb Bb F) and 13-15 to major, pentatonic or blues,
+ *                        each keeping the other's last choice, until FX + 16; the screen shows
+ *                        the key, then maj, pen or bls, or oFF.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -742,10 +743,14 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
 
 /* Effects on A quantize its tones: 1-12 pick the key, 9 C and on round the circle of fifths (9-12
  * C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F), in the kind of scale last picked; 13-15 pick the kind,
- * major, pentatonic or blues, in the key last picked. Both stay picked when the effect lets go,
- * and start as C major. Each tone moves to the nearest note of the scale that no older tone has (so
- * the low and high of a pair, and chords, land on separate notes), and back when the effect lets
- * go. B's talkboxes play the scale last picked. */
+ * major, pentatonic or blues, in the key last picked. Played with FX, the scale holds until FX +
+ * 16; on A's effects track, it's for those steps. Key and kind start as C major and stay picked.
+ * Each tone moves to the nearest note of the scale that no older tone has (so the low and high of a
+ * pair, and chords, land on separate notes), and back when it stops. B's talkboxes play the scale
+ * last picked. */
+static volatile int8_t scale_key, scale_kind; /* the scale last picked: C major to start */
+static volatile int8_t scale_latched; /* FX + 1-15 on A quantize until FX + 16 */
+static volatile int8_t scale_made = 1; /* B's talkboxes have the scale */
 static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9 }; /* by effect */
 /* By semitone above the root: major 0 2 4 5 7 9 11, pentatonic 0 2 4 7 9, blues 0 2 3 4 7 9 (a
  * major key's: the same notes as its relative minor's blues scale) */
@@ -772,20 +777,28 @@ static uint32_t semitones_ratio(int32_t q16)
   return exp2_fine((int32_t)(((int64_t)q16 * 357913941 + (1LL << 31)) >> 32)); /* / 12, no divide */
 }
 
+/* Effect 1-15 on A: its key or kind becomes the scale's. */
+static void scale_pick(int effect)
+{
+  int k = effect <= 12 ? effect_root[effect] : scale_key, s = effect <= 12 ? scale_kind : effect - 13;
+  if (k != scale_key || s != scale_kind) {
+    scale_key = (int8_t)k;
+    scale_kind = (int8_t)s;
+    scale_made = 0;
+  }
+}
+
 static void quantize_tones(void)
 {
   int effect = fx_now(INSTRUMENT_TONES);
-  static int key, kind, made = 1; /* C major; made: B's talkboxes have it */
-  if (effect >= 1 && effect <= 15) {
-    int k = effect <= 12 ? effect_root[effect] : key, s = effect <= 12 ? kind : effect - 13;
-    made &= k == key && s == kind;
-    key = k;
-    kind = s;
+  if (effect >= 1 && effect <= 15) { /* the track's */
+    scale_pick(effect);
   }
-  int root = effect >= 1 && effect <= 15 ? key : -1;
-  uint16_t scale = scale_kinds[kind];
-  if (!made) { /* B's eight, from the root up, on into the next octave for the shorter scales */
-    made = 1;
+  int key = scale_key;
+  int root = scale_latched || (effect >= 1 && effect <= 15) ? key : -1;
+  uint16_t scale = scale_kinds[scale_kind];
+  if (!scale_made) { /* B's eight, from the root up, on into the next octave for the shorter scales */
+    scale_made = 1;
     for (int d = 0, k = 0; k < 8; d++) {
       if ((scale >> (d % 12)) & 1) {
         celp_scale_step[k++] = (uint32_t)(((uint64_t)C3_SAW_STEP * semitones_ratio((key + d) << 16)) >> 16);
@@ -1650,18 +1663,49 @@ static void talk_start(void)
 }
 
 static int message_sync = -1; /* showing SY<n> instead of a number */
+static uint8_t message_glyph[2][3]; /* or these, the first for the first half when there are two */
+static int message_glyphs;
+#define GLYPH_MESSAGE_MS 700 /* each */
 
 static void show_message(int value)
 {
   message_value = value;
   message_sync = -1;
+  message_glyphs = 0;
   message_ms = MESSAGE_MS;
 }
 
 static void show_sync_mode(void)
 {
   message_sync = sync_mode;
+  message_glyphs = 0;
   message_ms = MESSAGE_MS;
+}
+
+/* A's scale: its key (a flat as a small b after the letter), then maj, pen or bls; or oFF. */
+static void show_scale(int on)
+{
+  /* by key, C up: the letter and whether it's flat (C# and F# show as Db and Gb) */
+  static const uint8_t letter[12] = { 0x39, 0x5e, 0x5e, 0x79, 0x79, 0x71, 0x3d, 0x3d, 0x77, 0x77, 0x7c, 0x7c };
+  static const uint16_t flats = 0x54a; /* Db Eb Gb Ab Bb */
+  static const uint8_t kinds[3][3] = { { 0x37, 0x77, 0x1e }, { 0x73, 0x79, 0x54 }, { 0x7c, 0x38, 0x6d } };
+  message_sync = -1;
+  if (!on) {
+    message_glyph[0][0] = 0x5c; /* oFF */
+    message_glyph[0][1] = message_glyph[0][2] = 0x71;
+    message_glyphs = 1;
+    message_ms = GLYPH_MESSAGE_MS;
+    return;
+  }
+  int key = scale_key;
+  message_glyph[0][0] = letter[key];
+  message_glyph[0][1] = (flats >> key) & 1 ? 0x7c : 0;
+  message_glyph[0][2] = 0;
+  for (int i = 0; i < 3; i++) {
+    message_glyph[1][i] = kinds[scale_kind][i];
+  }
+  message_glyphs = 2;
+  message_ms = 2 * GLYPH_MESSAGE_MS;
 }
 
 static void cycle_bpm_preset(void)
@@ -1778,7 +1822,17 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   if (held & KEY_FX) {
     live_fx = key + 1;
     live_fx_key = key;
-    show_message(key + 1);
+    if (instrument == INSTRUMENT_TONES) { /* the scale, held until FX + 16 */
+      __disable_irq();
+      if (key + 1 < FX_OFF) {
+        scale_pick(key + 1);
+      }
+      scale_latched = key + 1 < FX_OFF;
+      __enable_irq();
+      show_scale(key + 1 < FX_OFF);
+    } else {
+      show_message(key + 1);
+    }
     return;
   }
   if ((held & KEY_SOUND) && (held & KEY_PATTERN)) {
@@ -1935,6 +1989,9 @@ static void draw_frame(void)
   lcd_clear();
   if (message_ms > 0 && message_sync >= 0) {
     lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
+  } else if (message_ms > 0 && message_glyphs) {
+    const uint8_t *g = message_glyph[message_glyphs == 2 && message_ms <= GLYPH_MESSAGE_MS];
+    lcd_glyphs(g[0], g[1], g[2]);
   } else if (message_ms <= 0 && talk_show_ms > 0) {
     int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
     lcd_time(hours ? hours : 12, minutes % 60);
