@@ -5,7 +5,7 @@
  *
  * what is one of:
  *   all              the whole timeline at speed 1, plain (build with -DCELP_POSTFILTER=0 and give
- *                    tools/celp_kit.py's CELP_REF file as value to compare against the encoder's)
+ *                    tools/celp_kit.mjs's --ref file as value to compare against the encoder's)
  *   speed V          the talking clock's clips with the left knob at V (-127 to 127)
  *   formant V        the same with the right knob at V
  *   fx N             the same with effect N (1-15)

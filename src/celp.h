@@ -1,5 +1,5 @@
 /* CELP speech: futel's B kit stored as the recipe for an excitation and a filter, and remade as it
- * plays. Generated data in celp_kit.h (tools/celp_kit.py).
+ * plays. Generated data in celp_kit.h (tools/celp_kit.mjs).
  *
  * The timeline runs in 5ms pieces (40 samples at 8kHz), four to a 20ms frame. A frame has ten
  * reflection coefficients, the vocal tract as a lattice filter, which each piece takes between this
@@ -54,7 +54,7 @@
 #define CELP_PF_NUM 6 /* the postfilter's taps: A(z/0.55)'s, and A(z/0.7)'s */
 #define CELP_PF_DEN 8
 #ifndef CELP_POSTFILTER
-#define CELP_POSTFILTER 1 /* 0 for the plain decode, to check against tools/celp_kit.py's */
+#define CELP_POSTFILTER 1 /* 0 for the plain decode, to check against tools/celp_kit.mjs's */
 #endif
 
 enum { CELP_VOWEL_AH, CELP_VOWEL_EE, CELP_VOWEL_EH, CELP_VOWEL_OO, CELP_VOWEL_ER };
@@ -75,7 +75,6 @@ extern const int16_t celp_k_table[256];  /* index + 128 -> Q15 */
 extern const uint16_t celp_ga_table[16]; /* Q14 */
 extern const uint16_t celp_gc_table[16]; /* Q15, each pulse's height */
 extern const int16_t celp_vowel_k[CELP_VOWELS][CELP_ORDER]; /* Q15 */
-extern const int16_t celp_mean_k[CELP_ORDER];               /* the speaker's average vowel, Q15 */
 extern const uint8_t celp_book[CELP_BOOK][CELP_PULSES];     /* place, and 0x80 for a negative pulse */
 
 enum { CELP_FILTER_PLAIN, CELP_FILTER_MORPH, CELP_FILTER_FREEZE };

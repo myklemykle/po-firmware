@@ -115,7 +115,7 @@
 #endif
 #include "sine_table.h"
 #include "time_voice.h"
-_Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h: run tools/celp_kit.py");
+_Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h: run tools/celp_kit.mjs");
 
 #define STEPS STORE_STEPS
 #define PATTERNS STORE_PATTERNS

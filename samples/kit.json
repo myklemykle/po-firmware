@@ -1,0 +1,20 @@
+{
+  "about": "futel's built-in B kit, for tools/celp_kit.mjs: recordings in this folder, end to end on keys 1-16. A recording with cuts spans several keys (one more than its cuts, which are in its own samples); keep is the part of it to use, in its own samples. Each key's trims reach across its whole recording.",
+  "recordings": [
+    { "file": "welcome to futel.wav" },
+    { "file": "if youd like to make a call.wav", "cuts": [77649] },
+    { "file": "you are too late.wav", "keep": [9956, 43371], "note": "without the lead-in silence or the click at the end" },
+    { "file": "we're sorry.wav" },
+    { "file": "your call did not go through.wav" },
+    { "file": "will you please hang up.wav" },
+    { "file": "what is my number.wav" },
+    { "file": "this is a recording.wav" },
+    { "file": "please make a note of it.wav" },
+    { "file": "I read you.wav" },
+    { "file": "In New York City.wav" },
+    { "file": "this mission is too important.wav" },
+    { "file": "bass.wav" },
+    { "file": "groovy_17.wav", "keep": [2100, 25137], "note": "without the lead-in silence" },
+    { "file": "groovy_18.wav" }
+  ]
+}
