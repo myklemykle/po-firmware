@@ -612,9 +612,9 @@ static int32_t voice_load(const voice_t *v)
     int32_t speed = v->speed < 0x10000 ? 0x10000 : (v->speed > 9 * 0x10000 ? 9 * 0x10000 : v->speed);
     load = 5800 + ((speed * 500) >> 16);
   }
-  /* half again, for what the counts miss (pieces starting together, the bus): measured on the PO,
-   * the long phrases' overlaps then keep about three voices and nothing late */
-  return (v->formant ? load + 2100 : load) * 3 / 2;
+  /* twice, for what the counts miss (pieces starting together, the bus): measured on the PO, the
+   * long phrases' overlaps then keep two or three voices and nothing late */
+  return (v->formant ? load + 2100 : load) * 2;
 }
 
 /* Over the budget, B's oldest voices fade out (all but keep, if that's one), so the rest play
