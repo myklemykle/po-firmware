@@ -17,12 +17,16 @@ OPENOCD := ../openocd/src/openocd -s ../openocd/tcl -f interface/cmsis-dap.cfg -
 
 # Saved patterns and knob animation live in the top DATA_TOP_KB of flash.
 DATA_TOP_KB := 52
+# And below them, on the 256K units, futel's B kit (src/kit.h), written apart from the firmware.
+KIT_KB := $(if $(filter 256,$(FLASH_KB)),80,0)
+KIT_AREA := $(shell echo $$((($(FLASH_KB) - $(DATA_TOP_KB) - $(KIT_KB)) * 1024)))
 # What the firmware info block (src/fwinfo.h) says this build is.
 FW_VERSION := $(shell git describe --always --dirty --tags --abbrev=7)
 
 CFLAGS := -mcpu=cortex-m3 -mthumb -Os -g -Wall -Wextra -std=c11 -ffreestanding \
 	-ffunction-sections -fdata-sections -DEFM32LG890F128 -DMODEL_$(MODEL) \
 	-DFW_APP='"$(APP)"' -DFW_MODEL='"$(MODEL)"' -DFW_VERSION='"$(FW_VERSION)"' -DDATA_TOP_KB=$(DATA_TOP_KB) \
+	-DKIT_AREA=$(KIT_AREA) -DKIT_AREA_BYTES=$(KIT_KB)*1024 \
 	-Isrc -Ivendor/silabs -Ivendor/cmsis $(EXTRA_CFLAGS)
 LDFLAGS := -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD)/$(APP).map -L$(BUILD) -T efm32lg890f128.ld
 
@@ -38,7 +42,7 @@ endif
 
 $(BUILD)/memory.ld: Makefile
 	mkdir -p $(BUILD)
-	echo 'MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = $(shell echo $$(($(FLASH_KB) - $(DATA_TOP_KB))))K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 32K }' > $@
+	echo 'MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = $(shell echo $$(($(FLASH_KB) - $(DATA_TOP_KB) - $(KIT_KB))))K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 32K }' > $@
 
 # Rebuilds when the version changes (a commit, or uncommitted changes), not just the sources.
 $(BUILD)/version.txt: FORCE

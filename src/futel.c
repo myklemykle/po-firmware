@@ -103,8 +103,7 @@
 
 #include "audio.h"
 #include "automation.h"
-#include "drum_kit.h" /* the timeline: where each sound starts and ends */
-#include "celp_kit.h"  /* and what plays along it */
+#include "celp_kit.h"  /* the clock's words, and the kit built in (kit.h) */
 #include "fwinfo.h"
 #include "font_table.h"
 #include "patstore.h"
@@ -185,11 +184,27 @@ enum { INSTRUMENT_TONES, INSTRUMENT_DRUMS };
 static volatile int instrument;
 #define HIFI_RATE (SAMPLE_RATE / 2) /* the kit's best rate, which trim speeds are tuned for */
 
-/* Where each drum plays from and to on the kit's timeline, in its own sounds' rate (kit_rate). */
+/* B's kit: the one in its flash area if that's a good one, or the one built in. */
+static const kit_header_t *kit = &celp_default_kit.h;
+static const celp_frame_t *kit_frame = celp_default_kit.f;
+static int32_t kit_pieces = (int32_t)(sizeof celp_default_kit.f / sizeof(celp_frame_t)) * CELP_SUBS;
+#define KIT_STEP ((KIT_RATE * 65536U + SAMPLE_RATE / 2) / SAMPLE_RATE) /* 8kHz, Q16 an output sample */
+
+static void kit_load(void)
+{
+  const kit_header_t *k = (const kit_header_t *)KIT_AREA;
+  if (KIT_AREA_BYTES && kit_valid(k, KIT_AREA_BYTES)) {
+    kit = k;
+    kit_frame = kit_frames(k);
+    kit_pieces = (int32_t)k->frames * CELP_SUBS;
+  }
+}
+
+/* Where each drum plays from and to on the kit's timeline, in 8kHz samples. */
 static uint32_t region_start[KIT_SOUNDS], region_end[KIT_SOUNDS];
-#define REGION_MIN(s) (kit_rate[s] / 100U) /* 10ms */
-#define TIMELINE_END ((uint32_t)CELP_PIECES * CELP_SUB) /* the kit and the talking clock's words */
-#define AUDITION_SAMPLES(s) (kit_rate[s] * 6U / 10U) /* 600ms */
+#define REGION_MIN(s) (KIT_RATE / 100U) /* 10ms */
+#define TIMELINE_END ((uint32_t)kit_pieces * CELP_SUB)
+#define AUDITION_SAMPLES(s) (KIT_RATE * 6U / 10U) /* 600ms */
 #define TRIM_ACCEL 16 /* knob counts per reading that double a trim's speed */
 #define AUDITION_REST_MS 150 /* a knob this still has stopped moving */
 
@@ -488,7 +503,7 @@ static void animate_voice(voice_t *v, int snap)
 static uint32_t length_base(int inst, int s)
 {
   return inst == INSTRUMENT_DRUMS
-             ? (uint32_t)(((uint64_t)(region_end[s] - region_start[s]) << 16) / kit_step[s])
+             ? (uint32_t)(((uint64_t)(region_end[s] - region_start[s]) << 16) / KIT_STEP)
              : tone_samples;
 }
 
@@ -580,7 +595,7 @@ static int32_t talk_render(void)
     talk.up.clock -= 0x10000UL;
     if (talk.word_clip.at == CELP_SUB) {
       int32_t piece = (int32_t)((celp_clip_from[word] + (talk.pos >> 16)) / CELP_SUB);
-      celp_advance(&talk.word_clip, celp_frames, CELP_FRAMES, piece, piece + 1, 0, &plain_fx);
+      celp_advance(&talk.word_clip, celp_clip_frames, CELP_CLIP_FRAMES, piece, piece + 1, 0, &plain_fx);
     }
     celp_up_push(&talk.up, celp_sample(&talk.word_clip, 0, 0));
   }
@@ -729,7 +744,7 @@ static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps,
       }
       v->next_piece = speed >= 0 ? next : -1;
       uint32_t t = DWT->CYCCNT;
-      celp_advance(c, celp_frames, CELP_FRAMES, piece, next, speed < 0, &fx);
+      celp_advance(c, kit_frame, kit->frames, piece, next, speed < 0, &fx);
       render_profile.cycles[4] += DWT->CYCCNT - t;
       render_profile.synth_steps++;
     }
@@ -1002,7 +1017,7 @@ void audio_render_block(int16_t *out, int n)
   }
   static celp_up_t bus_up;
   static int32_t bus[BUS_MAX], side_a[BUS_MAX]; /* static: off the stack, which is short */
-  uint32_t bus_step = kit_step[0]; /* 8kHz, in Q16 steps an output sample: every sound's the same */
+  uint32_t bus_step = KIT_STEP;
   static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
   if (!outputs_per_step) {
     outputs_per_step = (uint32_t)(0x100000000ULL / bus_step);
@@ -1176,7 +1191,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   if (v->instrument == INSTRUMENT_DRUMS) {
     /* The pieces its region covers on the CELP timeline */
     int32_t lo = (int32_t)(from / CELP_SUB), hi = (int32_t)((to + CELP_SUB - 1) / CELP_SUB);
-    hi = hi > CELP_PIECES ? CELP_PIECES : hi;
+    hi = hi > kit_pieces ? kit_pieces : hi;
     v->piece_lo = lo < hi ? lo : hi - 1;
     v->piece_hi = hi;
     v->started = 0;
@@ -1192,13 +1207,13 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
     v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
     if (v->speed >= 0) { /* (backwards, the first piece is quiet while the next is made) */
       celp_voice_t *c = &v->celp; /* and its first filter, which celp_advance then finds ready */
-      c->frames = celp_frames;
-      c->frame_count = CELP_FRAMES;
+      c->frames = kit_frame;
+      c->frame_count = kit->frames;
       c->fx.formant = v->formant;
       celp_effect(fx_now(INSTRUMENT_DRUMS), celp_clock, &c->fx);
       c->want = v->piece_pos >> 16;
       __enable_irq();
-      celp_excite_to(c, celp_frames, v->piece_pos >> 16, CELP_WARM);
+      celp_excite_to(c, kit_frame, v->piece_pos >> 16, CELP_WARM);
       celp_prepare(c);
       __disable_irq();
     }
@@ -2488,11 +2503,11 @@ static void trim_audition(int s, int knob)
  * past its first 10 seconds or before it, tenths of a second along the whole timeline. */
 static int trim_shown(int s, uint32_t point)
 {
-  uint32_t lo = kit_group_lo[s];
-  if (point >= lo && (point - lo) * 100 / kit_rate[s] < 1000) {
-    return (int)((point - lo) * 100 / kit_rate[s]);
+  uint32_t lo = kit->group_lo[s];
+  if (point >= lo && (point - lo) * 100 / KIT_RATE < 1000) {
+    return (int)((point - lo) * 100 / KIT_RATE);
   }
-  return (int)(point * 10 / kit_rate[s]);
+  return (int)(point * 10 / KIT_RATE);
 }
 
 static void trim_poll(void)
@@ -2515,7 +2530,7 @@ static void trim_poll(void)
     if (delta > KNOB_NOISE || delta < -KNOB_NOISE) {
       int speed = delta < 0 ? -delta : delta;
       /* The same knob turn moves the same time whatever the sound's rate, by at least a sample. */
-      int32_t move = delta * (1 + speed / TRIM_ACCEL) * (int32_t)kit_rate[s] / HIFI_RATE;
+      int32_t move = delta * (1 + speed / TRIM_ACCEL) * (int32_t)KIT_RATE / HIFI_RATE;
       move = move ? move : (delta < 0 ? -1 : 1);
       int32_t at = (int32_t)(k ? region_end[s] : region_start[s]) + move;
       uint32_t point = at < (int32_t)lo ? lo : (at > (int32_t)hi ? hi : (uint32_t)at);
@@ -2539,14 +2554,16 @@ static void trim_poll(void)
  * Those saved before trims could reach past their own recording were offsets into it, coarser for
  * a long one, under the kit's plain id; they still load. */
 #define TRIM_SHIFT 3
-#define TRIM_WHOLE_ID (KIT_ID ^ 0xa5a5U) /* the kit the trims were made on, saved the newer way */
-_Static_assert((TIMELINE_END >> TRIM_SHIFT) < 0xffffU, "trims won't fit 16 bits");
+#define TRIM_WHOLE_ID (kit->id ^ 0xa5a5U) /* the kit the trims were made on, saved the newer way */
+_Static_assert(((KIT_AREA_BYTES / 26U * CELP_SUBS * CELP_SUB) >> TRIM_SHIFT) < 0xffffU &&
+               ((sizeof celp_default_kit.f / 26U * CELP_SUBS * CELP_SUB) >> TRIM_SHIFT) < 0xffffU,
+               "trims won't fit 16 bits");
 
 static int trim_shift_old(int s)
 {
   int shift = 0;
 
-  while (((kit_group_hi[s] - kit_group_lo[s]) >> shift) >= 0xffffU) {
+  while (((kit->group_hi[s] - kit->group_lo[s]) >> shift) >= 0xffffU) {
     shift++;
   }
   return shift;
@@ -2555,12 +2572,12 @@ static int trim_shift_old(int s)
 /* Trims made on a different kit point at the wrong audio, so they're dropped. */
 static void regions_load(void)
 {
-  int whole = store.settings[SETTING_KIT_ID] == TRIM_WHOLE_ID, old = store.settings[SETTING_KIT_ID] == KIT_ID;
+  int whole = store.settings[SETTING_KIT_ID] == TRIM_WHOLE_ID, old = store.settings[SETTING_KIT_ID] == kit->id;
 
   for (int s = 0; s < KIT_SOUNDS; s++) {
     uint32_t start = store.settings[SETTING_TRIM + 2 * s], end = store.settings[SETTING_TRIM + 2 * s + 1];
-    region_start[s] = kit_start[s];
-    region_end[s] = kit_end[s];
+    region_start[s] = kit->start[s];
+    region_end[s] = kit->end[s];
     if (!(whole || old) || !start || !end) {
       continue;
     }
@@ -2568,8 +2585,8 @@ static void regions_load(void)
       start = (start - 1) << TRIM_SHIFT;
       end = (end - 1) << TRIM_SHIFT;
     } else {
-      start = kit_group_lo[s] + ((start - 1) << trim_shift_old(s));
-      end = kit_group_lo[s] + ((end - 1) << trim_shift_old(s));
+      start = kit->group_lo[s] + ((start - 1) << trim_shift_old(s));
+      end = kit->group_lo[s] + ((end - 1) << trim_shift_old(s));
     }
     if (start + REGION_MIN(s) <= end && end <= TIMELINE_END) {
       region_start[s] = start;
@@ -2600,7 +2617,7 @@ static void bases_load(void)
 static void regions_store(void)
 {
   for (int s = 0; s < KIT_SOUNDS; s++) {
-    int trimmed = region_start[s] != kit_start[s] || region_end[s] != kit_end[s];
+    int trimmed = region_start[s] != kit->start[s] || region_end[s] != kit->end[s];
     store.settings[SETTING_TRIM + 2 * s] = trimmed ? (uint16_t)((region_start[s] >> TRIM_SHIFT) + 1) : 0;
     store.settings[SETTING_TRIM + 2 * s + 1] = trimmed ? (uint16_t)((region_end[s] >> TRIM_SHIFT) + 1) : 0;
   }
@@ -2726,21 +2743,21 @@ static void celp_benchmark(void)
   int32_t sink = 0;
   __disable_irq();
   celp_start(&v);
-  celp_advance(&v, celp_frames, CELP_FRAMES, 2000, 2001, 0, &fx);
+  celp_advance(&v, celp_clip_frames, CELP_CLIP_FRAMES, 2000, 2001, 0, &fx);
   uint32_t t = DWT->CYCCNT;
   for (int i = 0; i < 100; i++) {
-    celp_excite(&v, celp_frames, 2001 + i);
+    celp_excite(&v, celp_clip_frames, 2001 + i);
   }
   celp_bench.excite = (DWT->CYCCNT - t) / 100;
   t = DWT->CYCCNT;
   for (int i = 0; i < 100; i++) {
-    celp_plan(&v, celp_frames, CELP_FRAMES, 2000 + i, &fx, &v.now);
+    celp_plan(&v, celp_clip_frames, CELP_CLIP_FRAMES, 2000 + i, &fx, &v.now);
   }
   celp_bench.plan = (DWT->CYCCNT - t) / 100;
   fx.formant = 60;
   t = DWT->CYCCNT;
   for (int i = 0; i < 100; i++) {
-    celp_plan(&v, celp_frames, CELP_FRAMES, 2000 + i, &fx, &v.now);
+    celp_plan(&v, celp_clip_frames, CELP_CLIP_FRAMES, 2000 + i, &fx, &v.now);
   }
   celp_bench.plan_formant = (DWT->CYCCNT - t) / 100;
   fx.formant = 0;
@@ -2753,7 +2770,7 @@ static void celp_benchmark(void)
   uint32_t adv = 0, smp = 0;
   for (int i = 0; i < 200; i++) {
     t = DWT->CYCCNT;
-    celp_advance(&v, celp_frames, CELP_FRAMES, 2000 + i, 2001 + i, 0, &fx);
+    celp_advance(&v, celp_clip_frames, CELP_CLIP_FRAMES, 2000 + i, 2001 + i, 0, &fx);
     adv += DWT->CYCCNT - t;
     t = DWT->CYCCNT;
     for (int j = 0; j < CELP_SUB; j++) {
@@ -2767,7 +2784,7 @@ static void celp_benchmark(void)
   adv = smp = 0;
   for (int i = 0; i < 200; i++) {
     t = DWT->CYCCNT;
-    celp_advance(&v, celp_frames, CELP_FRAMES, 2400 - i, 2399 - i, 1, &fx);
+    celp_advance(&v, celp_clip_frames, CELP_CLIP_FRAMES, 2400 - i, 2399 - i, 1, &fx);
     adv += DWT->CYCCNT - t;
     t = DWT->CYCCNT;
     for (int j = 0; j < CELP_SUB; j++) {
@@ -2783,10 +2800,10 @@ static void celp_benchmark(void)
     celp_start(&v);
     fx.formant = cases[c].formant;
     uint32_t all = 0, most_start = 0, most_sample = 0;
-    int32_t at = cases[c].step > 0 ? 100 : 6600;
+    int32_t at = cases[c].step > 0 ? 100 : CELP_CLIP_FRAMES * CELP_SUBS - 50; /* the clock's words */
     for (int i = 0; i < 100; i++) {
       t = DWT->CYCCNT;
-      celp_advance(&v, celp_frames, CELP_FRAMES, at, at + cases[c].step, cases[c].step < 0, &fx);
+      celp_advance(&v, celp_clip_frames, CELP_CLIP_FRAMES, at, at + cases[c].step, cases[c].step < 0, &fx);
       uint32_t d = DWT->CYCCNT - t;
       all += d;
       most_start = i > 2 && d > most_start ? d : most_start;
@@ -2864,6 +2881,7 @@ int main(void)
   instrument = store.settings[SETTING_INSTRUMENT] == INSTRUMENT_DRUMS ? INSTRUMENT_DRUMS : INSTRUMENT_TONES;
   int16_t balance = (int16_t)store.settings[SETTING_MIX];
   set_mix(balance > 127 ? 127 : (balance < -127 ? -127 : balance));
+  kit_load();
   regions_load();
   bases_load();
   /* Saves from before layers had one set of notes, played on whichever instrument was picked. */

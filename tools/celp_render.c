@@ -23,6 +23,13 @@ static inline void __disable_irq(void) {}
 static inline void __enable_irq(void) {}
 #include "celp_kit.h"
 
+/* The timeline as it was before the kit had a flash area of its own: the built-in kit, then the
+ * clock's words, so CELP_REF still lines up with the encoder's decode. */
+#define KIT_FRAMES ((int32_t)(sizeof celp_default_kit.f / sizeof(celp_frame_t)))
+#define TL_FRAMES (KIT_FRAMES + CELP_CLIP_FRAMES)
+#define TL_PIECES (TL_FRAMES * CELP_SUBS)
+static celp_frame_t tl[TL_FRAMES];
+
 static int prepare_every; /* CELP_PREPARE=n: celp_prepare every n samples, as the PO would */
 
 /* futel's left knob on B: 0 is as recorded; right of it faster, to 16x; left of it slower to a
@@ -79,7 +86,7 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
   celp_effect(effect, 0, &fx);
   int32_t idx = (int32_t)(pos >> 16);
   int32_t after = lo + (int32_t)((((pos + speed) >> 16) - lo) % span + span) % span;
-  celp_advance(&v, celp_frames, CELP_FRAMES, idx, after, speed < 0, &fx);
+  celp_advance(&v, tl, TL_FRAMES, idx, after, speed < 0, &fx);
   for (long t = 0; t < samples; t++) {
     if (v.at == CELP_SUB) {
       speed = knob_speed(speed_at(t));
@@ -91,7 +98,7 @@ static void play(int32_t lo, int32_t hi, long samples, int (*speed_at)(long), in
 #ifdef CELP_EXC_HOOK
       hook_idx = idx;
 #endif
-      celp_advance(&v, celp_frames, CELP_FRAMES, idx, after, speed < 0, &fx);
+      celp_advance(&v, tl, TL_FRAMES, idx, after, speed < 0, &fx);
     }
     int32_t ext = (int32_t)(8000 * sin(2 * M_PI * 440 * t / CELP_RATE)); /* side A, for effect 13 */
     static uint32_t ext_energy;
@@ -137,11 +144,13 @@ int main(int argc, char **argv)
 #endif
   prepare_every = getenv("CELP_PREPARE") ? atoi(getenv("CELP_PREPARE")) : 0;
   int value = argc > 3 ? atoi(argv[3]) : 0;
-  int32_t clips = (int32_t)(celp_clip_from[0] / CELP_SUB);
-  long clip_samples = (long)(CELP_PIECES - clips) * CELP_SUB;
+  memcpy(tl, celp_default_kit.f, sizeof celp_default_kit.f);
+  memcpy(tl + KIT_FRAMES, celp_clip_frames, sizeof celp_clip_frames);
+  int32_t clips = KIT_FRAMES * CELP_SUBS;
+  long clip_samples = (long)(TL_PIECES - clips) * CELP_SUB;
   if (!strcmp(what, "all")) {
     fixed_value = 0;
-    play(0, CELP_PIECES, (long)CELP_PIECES * CELP_SUB, fixed, 0, 0);
+    play(0, TL_PIECES, (long)TL_PIECES * CELP_SUB, fixed, 0, 0);
     if (argc > 3) { /* against the encoder's float decode */
       FILE *r = fopen(argv[3], "rb");
       double se = 0, sx = 0;
@@ -156,19 +165,19 @@ int main(int argc, char **argv)
     }
   } else if (!strcmp(what, "speed")) {
     fixed_value = value;
-    play(clips, CELP_PIECES, 12L * CELP_RATE, fixed, 0, 0);
+    play(clips, TL_PIECES, 12L * CELP_RATE, fixed, 0, 0);
   } else if (!strcmp(what, "formant")) {
     fixed_value = 0;
-    play(clips, CELP_PIECES, clip_samples, fixed, value, 0);
+    play(clips, TL_PIECES, clip_samples, fixed, value, 0);
   } else if (!strcmp(what, "fx")) {
     fixed_value = 0;
-    play(clips, CELP_PIECES, clip_samples, fixed, 0, value);
+    play(clips, TL_PIECES, clip_samples, fixed, 0, value);
   } else if (!strcmp(what, "region")) { /* region LO HI [effect]: those 8kHz samples of the timeline, twice */
     fixed_value = 0;
     int32_t lo = atoi(argv[3]) / CELP_SUB, hi = atoi(argv[4]) / CELP_SUB;
     play(lo, hi, 2L * (hi - lo) * CELP_SUB, getenv("RAMP") ? ramp : fixed, 0, argc > 5 ? atoi(argv[5]) : 0);
   } else if (!strcmp(what, "sweep")) {
-    play(clips, CELP_PIECES, 30L * CELP_RATE, sweep, 0, 0);
+    play(clips, TL_PIECES, 30L * CELP_RATE, sweep, 0, 0);
   } else {
     fprintf(stderr, "what?\n");
     return 1;
