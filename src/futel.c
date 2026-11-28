@@ -260,6 +260,9 @@ typedef struct {
   int8_t follows;     /* A, under effect 13 on B: started by a B note, and sounding while B does */
   int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
   int32_t glide[2];   /* A: its low and high tones' way to a scale's notes, Q16 semitones */
+  int32_t glide_from[2]; /* A: where that was as the scale last began to change */
+  int16_t pick[2];    /* A: the notes they have, kept while they fit, or -1 */
+  uint8_t morph_seen; /* A: the scale change glide_from is from */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -754,7 +757,10 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
  * 16; on A's effects track, it's for those steps. Key and kind start as C major and stay picked.
  * Each tone moves to the nearest note of the scale; when an older tone has that, to the same note
  * an octave or more away, the nearer side first (so the low and high of a pair, and chords, never
- * land on each other), anywhere in the audible range; and back when it stops. B's talkboxes play the scale
+ * land on each other), anywhere in the audible range; and back when it stops. A tone keeps its
+ * note while it still fits, and its octave while that's free, so tones don't flicker between two
+ * notes or jump octaves as others end. Changing key or kind while quantizing slides every tone to
+ * the new scale over MORPH_STEPS; turning quantizing on or off moves them at once. B's talkboxes play the scale
  * last picked. */
 static volatile int8_t scale_key, scale_kind; /* the scale last picked: C major to start */
 static volatile int8_t scale_latched; /* FX + 1-15 on A quantize until FX + 16 */
@@ -765,7 +771,8 @@ static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9
 static const uint16_t scale_kinds[3] = { 0xab5, 0x295, 0x29d };
 #define NOTE_LOWEST 16  /* E0, 21Hz: the scales run through the audible range */
 #define NOTE_HIGHEST 135 /* D#10, 19.9kHz */
-#define GLIDE_SHIFT 0 /* 0 moves at once; n goes 1/2^n of the way a block (1.4ms) */
+#define MORPH_STEPS 4 /* a change of scale slides every tone to it over this many steps */
+#define PICK_HOLD (65536 / 4) /* a tone keeps its note until another's a quarter semitone nearer */
 /* The DTMF pairs' pitches, low then high, in Q16 MIDI notes (69 is A440) */
 static const int32_t dtmf_low_note[4] = { 5043904, 5156914, 5271729, 5384457 };
 static const int32_t dtmf_high_note[4] = { 5668790, 5782119, 5895955, 6009874 };
@@ -798,7 +805,7 @@ static void scale_pick(int effect)
   }
 }
 
-static void quantize_tones(void)
+static void quantize_tones(int n)
 {
   int effect = fx_now(INSTRUMENT_TONES);
   if (effect >= 1 && effect <= 15) { /* the track's */
@@ -815,6 +822,20 @@ static void quantize_tones(void)
       }
     }
   }
+  /* A change of key or kind while quantizing slides the tones there over MORPH_STEPS, all
+   * together and arriving together, the way a gear-driven organ changes speed. */
+  static int last_root = -1, last_kind;
+  static uint32_t morph_left, morph_total;
+  static uint8_t morph_id;
+  if (root >= 0 && last_root >= 0 && (root != last_root || scale_kind != last_kind)) {
+    morph_total = morph_left = (uint32_t)MORPH_STEPS * 2 * tone_samples; /* tone_samples: half a step */
+    morph_id++;
+  }
+  last_root = root;
+  last_kind = scale_kind;
+  morph_left = morph_left > (uint32_t)n ? morph_left - (uint32_t)n : 0;
+  int32_t progress = morph_left ? (int32_t)(65536 - (((uint64_t)morph_left << 16) / morph_total)) : 65536;
+
   /* oldest first, so a note keeps its place as others come */
   int order[VOICES], count = 0;
   for (int i = 0; i < VOICES; i++) {
@@ -833,37 +854,56 @@ static void quantize_tones(void)
     voice_t *v = &voices[order[o]];
     /* the pitch knob's bend (its smoothed value, 256 a step of 127 to the octave), Q16 semitones */
     int32_t bend = (int32_t)(((int64_t)v->smooth[PARAM_PITCH] * 1585131) >> 16); /* * 12 * 256 / 127 */
+    int fresh = v->morph_seen != morph_id;
+    v->morph_seen = morph_id;
     for (int t = 0; t < 2; t++) {
       int32_t want = 0;
+      int pick = -1;
       if (root >= 0) {
         int32_t note = (t ? dtmf_high_note[v->sound % 4] : dtmf_low_note[v->sound / 4]) + bend;
-        /* the scale's nearest note, then if a tone has it, the same note an octave away, the
-         * nearer side first, and on through the audible range; failing all those, the nearest
-         * other note of the scale that's free */
-        int lo = note >> 16, hi = lo + 1, near = -1, pick = -1;
+        /* the scale's nearest note, or the one it has while that's in the scale and within
+         * PICK_HOLD of as near, so a tone between two doesn't flicker */
+        int lo = note >> 16, hi = lo + 1, near = -1;
         for (int tries = 0; tries < 24 && near < 0; tries++) {
-          int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
-          if (n >= NOTE_LOWEST && n <= NOTE_HIGHEST && ((scale >> ((n - root + 12) % 12)) & 1)) {
-            near = n;
+          int m = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (m >= NOTE_LOWEST && m <= NOTE_HIGHEST && ((scale >> ((m - root + 12) % 12)) & 1)) {
+            near = m;
           }
         }
+        int had = v->pick[t];
+        if (had >= 0 && near >= 0 && ((scale >> ((had - root + 12) % 12)) & 1)) {
+          int same = near + ((had - near) % 12 + 12) % 12; /* had's note, an octave of near's */
+          same = same - near > 6 ? same - 12 : same;
+          int32_t d_near = note - (near << 16), d_same = note - (same << 16);
+          d_near = d_near < 0 ? -d_near : d_near;
+          d_same = d_same < 0 ? -d_same : d_same;
+          if (d_same <= d_near + PICK_HOLD && same >= NOTE_LOWEST && same <= NOTE_HIGHEST) {
+            near = same;
+          }
+        }
+        /* then if an older tone has it, the same note an octave away, the nearer side first, and
+         * on through the audible range, but the octave it had while that's free; failing all
+         * those, the nearest other note of the scale that's free */
+        if (had >= 0 && near >= 0 && (had - near) % 12 == 0 && !(taken[had >> 5] & (1U << (had & 31)))) {
+          pick = had;
+        }
         for (int down = near, up = near + 12; near >= 0 && pick < 0 && (down >= NOTE_LOWEST || up <= NOTE_HIGHEST);) {
-          int n = down >= NOTE_LOWEST && (up > NOTE_HIGHEST || note - (down << 16) <= (up << 16) - note) ? down : up;
-          if (n == down) {
+          int m = down >= NOTE_LOWEST && (up > NOTE_HIGHEST || note - (down << 16) <= (up << 16) - note) ? down : up;
+          if (m == down) {
             down -= 12;
           } else {
             up += 12;
           }
-          if (!(taken[n >> 5] & (1U << (n & 31)))) {
-            pick = n;
+          if (!(taken[m >> 5] & (1U << (m & 31)))) {
+            pick = m;
           }
         }
         lo = note >> 16, hi = lo + 1;
         for (int tries = 0; tries < 48 && pick < 0; tries++) {
-          int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
-          if (n >= NOTE_LOWEST && n <= NOTE_HIGHEST && ((scale >> ((n - root + 12) % 12)) & 1) &&
-              !(taken[n >> 5] & (1U << (n & 31)))) {
-            pick = n;
+          int m = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (m >= NOTE_LOWEST && m <= NOTE_HIGHEST && ((scale >> ((m - root + 12) % 12)) & 1) &&
+              !(taken[m >> 5] & (1U << (m & 31)))) {
+            pick = m;
           }
         }
         if (pick >= 0) {
@@ -871,8 +911,17 @@ static void quantize_tones(void)
           want = (pick << 16) - note;
         }
       }
-      int32_t d = want - v->glide[t];
-      v->glide[t] += GLIDE_SHIFT ? (d >> GLIDE_SHIFT) + (d > 0) - (d < 0) : d;
+      int was = v->pick[t];
+      v->pick[t] = (int16_t)pick;
+      if (fresh) { /* where this change of scale slides it from */
+        v->glide_from[t] = was >= 0 || v->glide[t] ? v->glide[t] : want;
+      }
+      if (was < 0 && pick >= 0 && !fresh && v->glide[t] == 0) {
+        v->glide_from[t] = want; /* just quantized: at once */
+      }
+      v->glide[t] = morph_left && pick >= 0 && was >= 0
+                        ? v->glide_from[t] + (int32_t)(((int64_t)(want - v->glide_from[t]) * progress) >> 16)
+                        : want;
       if (v->glide[t]) {
         uint32_t *step = t ? &v->high_step : &v->low_step;
         *step = (uint32_t)(((uint64_t)*step * semitones_ratio(v->glide[t])) >> 16);
@@ -910,7 +959,7 @@ void audio_render_block(int16_t *out, int n)
       v->samples_left = 0;
     }
   }
-  quantize_tones();
+  quantize_tones(n);
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
   uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
@@ -1116,6 +1165,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];
     v->glide[0] = v->glide[1] = 0; /* starting where it would unquantized */
+    v->pick[0] = v->pick[1] = -1; /* and taking its notes at once */
   }
   animate_voice(v, 1);
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
