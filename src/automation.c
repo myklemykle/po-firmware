@@ -33,6 +33,36 @@ static uint16_t lane_key(int pattern, int sound, int param)
   return (uint16_t)((pattern << 8) | (sound << 4) | param);
 }
 
+/* Which instrument a kind belongs to */
+static int kind_instrument(int kind)
+{
+  return kind < AUTO_KINDS ? kind / AUTO_PARAMS : 1;
+}
+
+/* A lane's index, or NO_LANE: from lane_of, or for the unindexed kinds by looking. */
+static int find_lane(int pattern, int sound, int kind)
+{
+  if (kind < AUTO_KINDS) {
+    return lane_of[pattern][sound][kind];
+  }
+  uint16_t key = lane_key(pattern, sound, kind);
+  for (int i = 0; i < MAX_LANES; i++) {
+    if (image.keys[i] == key) {
+      return i;
+    }
+  }
+  return NO_LANE;
+}
+
+static void forget_lane(int pattern, int sound, int kind, int lane)
+{
+  image.keys[lane] = LANE_FREE;
+  if (kind < AUTO_KINDS) {
+    lane_of[pattern][sound][kind] = NO_LANE;
+  }
+  dirty = 1;
+}
+
 static void rebuild_index(void)
 {
   for (int p = 0; p < 16; p++) {
@@ -106,7 +136,7 @@ int automation_save(void)
 
 int automation_value(int pattern, int sound, int param, int point, int fraction, int base)
 {
-  int lane = lane_of[pattern][sound][param];
+  int lane = find_lane(pattern, sound, param);
 
   if (lane == NO_LANE) {
     return base;
@@ -120,7 +150,7 @@ int automation_value(int pattern, int sound, int param, int point, int fraction,
 
 int automation_write(int pattern, int sound, int param, int point, int value)
 {
-  int lane = lane_of[pattern][sound][param];
+  int lane = find_lane(pattern, sound, param);
 
   if (lane == NO_LANE) {
     for (lane = 0; lane < MAX_LANES && image.keys[lane] != LANE_FREE; lane++) {
@@ -132,7 +162,9 @@ int automation_write(int pattern, int sound, int param, int point, int value)
       image.points[lane][i] = AUTO_UNSET;
     }
     image.keys[lane] = lane_key(pattern, sound, param);
-    lane_of[pattern][sound][param] = (uint8_t)lane;
+    if (param < AUTO_KINDS) {
+      lane_of[pattern][sound][param] = (uint8_t)lane;
+    }
   }
   image.points[lane][point % AUTO_POINTS] = (int8_t)value;
   dirty = 1;
@@ -158,11 +190,9 @@ int automation_clear_lane(int pattern, int sound, int kind)
   int cleared = 0;
   __disable_irq();
   for (int s = sound < 0 ? 0 : sound; s < (sound < 0 ? 16 : sound + 1); s++) { /* -1: every sound */
-    int lane = lane_of[pattern][s][kind];
+    int lane = find_lane(pattern, s, kind);
     if (lane != NO_LANE) {
-      image.keys[lane] = LANE_FREE;
-      lane_of[pattern][s][kind] = NO_LANE;
-      dirty = 1;
+      forget_lane(pattern, s, kind, lane);
       cleared++;
     }
   }
@@ -177,8 +207,8 @@ int automation_copy_pattern(int from, int to, int instrument)
   }
   automation_clear_pattern(to, instrument);
   for (int s = 0; s < 16; s++) {
-    for (int a = AUTO_PARAMS * instrument; a < AUTO_PARAMS * (instrument + 1); a++) {
-      int lane = lane_of[from][s][a];
+    for (int a = 0; a < AUTO_ALL_KINDS; a++) {
+      int lane = kind_instrument(a) == instrument ? find_lane(from, s, a) : NO_LANE;
       if (lane == NO_LANE) {
         continue;
       }
@@ -196,12 +226,10 @@ void automation_clear_pattern(int pattern, int instrument)
 {
   __disable_irq();
   for (int s = 0; s < 16; s++) {
-    for (int a = AUTO_PARAMS * instrument; a < AUTO_PARAMS * (instrument + 1); a++) {
-      int lane = lane_of[pattern][s][a];
+    for (int a = 0; a < AUTO_ALL_KINDS; a++) {
+      int lane = kind_instrument(a) == instrument ? find_lane(pattern, s, a) : NO_LANE;
       if (lane != NO_LANE) {
-        image.keys[lane] = LANE_FREE;
-        lane_of[pattern][s][a] = NO_LANE;
-        dirty = 1;
+        forget_lane(pattern, s, a, lane);
       }
     }
   }

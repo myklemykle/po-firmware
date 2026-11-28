@@ -24,8 +24,13 @@
  *                        playing, it records onto each step it's held over, 16 clearing them.
  *                        Effects on B change the speech as it's made: 1-4 morph its vowels
  *                        toward "ah", "ee", "er" and "oo", 5-12 are talkboxes on the notes of
- *                        a scale (C major: 9-12 C D E F, 5-8 G A B C), 13 a talkbox playing
- *                        side A, 14 whispers, and 15 freezes the vocal tract for 320ms at a time.
+ *                        a scale (side A's, from C major: 9-12 C D E F, 5-8 G A B C), 13 a
+ *                        talkbox playing side A, 14 whispers, and 15 freezes the vocal tract for
+ *                        320ms at a time. On A, 1-12 quantize the tones to a key (9-12 C G D A,
+ *                        5-8 E B F# C#, 1-4 Ab Eb Bb F) and 13-15 to major, pentatonic or blues,
+ *                        each keeping the other's last choice, until FX + 16; pentatonic is on
+ *                        the key's fourth and blues on its fifth, so 13-15 walk I, IV and V. The
+ *                        screen shows the root, then maj, pen or bls, or oFF.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -255,6 +260,10 @@ typedef struct {
   int8_t preparing;   /* being started, outside the audio's interrupt: not to be taken meanwhile */
   int8_t follows;     /* A, under effect 13 on B: started by a B note, and sounding while B does */
   int8_t pattern;     /* the pattern it started in, whose recorded moves it plays to its end */
+  int32_t glide[2];   /* A: its low and high tones' way to a scale's notes, Q16 semitones */
+  int32_t glide_from[2]; /* A: where that was as the scale last began to change */
+  int16_t pick[2];    /* A: the notes they have, kept while they fit, or -1 */
+  uint8_t morph_seen; /* A: the scale change glide_from is from */
   celp_voice_t celp;  /* B: the decoder */
 } voice_t;
 static voice_t voices[VOICES];
@@ -427,6 +436,23 @@ static int smoothed(int32_t value)
   return (value + 128) >> 8;
 }
 
+static uint32_t exp2_fine(int32_t x);
+
+/* A's pitch knob, from its smoothed value (256 a step), in Q16 octaves: up to one up, and down one
+ * octave over the first 48 steps as it always went, then faster, to four down at the end, for
+ * bass. */
+#define PITCH_KNEE 24770 /* 48 steps of 127, Q16 */
+#define PITCH_CURVE 1985 /* Q8: what takes the rest down to four octaves */
+static int32_t tone_octaves(int32_t smooth)
+{
+  int32_t x = (int32_t)(((int64_t)smooth * 132104) >> 16); /* / (127 * 256), Q16 */
+  if (x >= -PITCH_KNEE) {
+    return x;
+  }
+  int32_t past = -x - PITCH_KNEE;
+  return x - (int32_t)(((((int64_t)past * past) >> 16) * PITCH_CURVE) >> 8);
+}
+
 static void animate_voice(voice_t *v, int snap)
 {
   int fraction;
@@ -435,7 +461,6 @@ static void animate_voice(voice_t *v, int snap)
   int32_t *pitch = &v->smooth[PARAM_PITCH];
 
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
-  uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
@@ -452,15 +477,19 @@ static void animate_voice(voice_t *v, int snap)
     v->speed = knob_speed(speed_knob);
     v->formant = (int8_t)smoothed(*pitch);
   } else {
+    uint32_t ratio = exp2_fine(tone_octaves(*pitch));
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
     v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
   }
 }
 
-/* What a length of 0 means: half a step on A, a drum's whole region on B (at half rate). */
+/* What a length of 0 means: half a step on A, a sound's whole region on B (at speed 1), in output
+ * samples. */
 static uint32_t length_base(int inst, int s)
 {
-  return inst == INSTRUMENT_DRUMS ? (region_end[s] - region_start[s]) * 2 : tone_samples;
+  return inst == INSTRUMENT_DRUMS
+             ? (uint32_t)(((uint64_t)(region_end[s] - region_start[s]) << 16) / kit_step[s])
+             : tone_samples;
 }
 
 /* Note length for a value of -127 to 127: the base times 2^(4 * value / 127). On B anything
@@ -589,6 +618,8 @@ volatile struct {
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
  * depends on its speed and formants. 0 once it's fading out. */
+#define B_VOICES 3 /* the most B plays at once, about what its CPU allows with long phrases */
+#define A_VOICES (VOICES - 1) /* A leaves B one at least */
 #define LOAD_BUDGET 36000 /* of 65536: room left for the mixing, and pieces starting together */
 static int32_t voice_load(const voice_t *v)
 {
@@ -605,7 +636,9 @@ static int32_t voice_load(const voice_t *v)
     int32_t speed = v->speed < 0x10000 ? 0x10000 : (v->speed > 9 * 0x10000 ? 9 * 0x10000 : v->speed);
     load = 5800 + ((speed * 500) >> 16);
   }
-  return v->formant ? load + 2100 : load;
+  /* twice, for what the counts miss (pieces starting together, the bus): measured on the PO, the
+   * long phrases' overlaps then keep two or three voices and nothing late */
+  return (v->formant ? load + 2100 : load) * 2;
 }
 
 /* Over the budget, B's oldest voices fade out (all but keep, if that's one), so the rest play
@@ -736,6 +769,187 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
   v->high_phase = high;
 }
 
+/* Effects on A quantize its tones: 1-12 pick the key, 9 C and on round the circle of fifths (9-12
+ * C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F), in the kind of scale last picked; 13-15 pick the kind,
+ * major, pentatonic or blues, in the key last picked. Played with FX, the scale holds until FX +
+ * 16; on A's effects track, it's for those steps. Key and kind start as C major and stay picked.
+ * Each tone moves to the nearest note of the scale; when an older tone has that, to the same note
+ * an octave or more away, the nearer side first (so the low and high of a pair, and chords, never
+ * land on each other), anywhere in the audible range; and back when it stops. A tone keeps its
+ * note while it still fits, and its octave while that's free, so tones don't flicker between two
+ * notes or jump octaves as others end. Changing key or kind while quantizing slides every tone to
+ * the new scale over MORPH_STEPS; turning quantizing on or off moves them at once. B's talkboxes play the scale
+ * last picked. */
+static volatile int8_t scale_key, scale_kind; /* the scale last picked: C major to start */
+static volatile int8_t scale_latched; /* FX + 1-15 on A quantize until FX + 16 */
+static volatile int8_t scale_made = 1; /* B's talkboxes have the scale */
+static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9 }; /* by effect */
+/* By semitone above the root: major 0 2 4 5 7 9 11, pentatonic 0 2 4 7 9, blues 0 2 3 4 7 9 (a
+ * major key's: the same notes as its relative minor's blues scale) */
+static const uint16_t scale_kinds[3] = { 0xab5, 0x295, 0x29d };
+/* and each kind's root above the key: pentatonic on the fourth, blues on the fifth, so 13-15
+ * walk I, IV and V */
+static const uint8_t kind_root[3] = { 0, 5, 7 };
+#define NOTE_LOWEST 16  /* E0, 21Hz: the scales run through the audible range */
+#define NOTE_HIGHEST 135 /* D#10, 19.9kHz */
+#define MORPH_STEPS 4 /* a change of scale slides every tone to it over this many steps */
+#define PICK_HOLD (65536 / 4) /* a tone keeps its note until another's a quarter semitone nearer */
+/* The DTMF pairs' pitches, low then high, in Q16 MIDI notes (69 is A440) */
+static const int32_t dtmf_low_note[4] = { 5043904, 5156914, 5271729, 5384457 };
+static const int32_t dtmf_high_note[4] = { 5668790, 5782119, 5895955, 6009874 };
+#define C3_SAW_STEP 70229587U /* C3 at celp.h's 8kHz, Q32 cycles a sample */
+
+/* 2^x for x in Q16 octaves, Q16, finer than exp2_q16: between pitch_ratio's entries */
+static uint32_t exp2_fine(int32_t x)
+{
+  int32_t whole = x >> 16;
+  uint32_t at = ((uint32_t)x & 0xffff) * 127;
+  uint32_t i = at >> 16, f = at & 0xffff;
+  uint32_t a = pitch_ratio[127 + i], b = pitch_ratio[128 + i];
+  uint32_t r = a + (uint32_t)(((uint64_t)(b - a) * f) >> 16);
+  return whole >= 0 ? r << whole : r >> -whole;
+}
+
+static uint32_t semitones_ratio(int32_t q16)
+{
+  return exp2_fine((int32_t)(((int64_t)q16 * 357913941 + (1LL << 31)) >> 32)); /* / 12, no divide */
+}
+
+/* Effect 1-15 on A: its key or kind becomes the scale's. */
+static void scale_pick(int effect)
+{
+  int k = effect <= 12 ? effect_root[effect] : scale_key, s = effect <= 12 ? scale_kind : effect - 13;
+  if (k != scale_key || s != scale_kind) {
+    scale_key = (int8_t)k;
+    scale_kind = (int8_t)s;
+    scale_made = 0;
+  }
+}
+
+static void quantize_tones(int n)
+{
+  int effect = fx_now(INSTRUMENT_TONES);
+  if (effect >= 1 && effect <= 15) { /* the track's */
+    scale_pick(effect);
+  }
+  int key = (scale_key + kind_root[scale_kind]) % 12;
+  int root = scale_latched || (effect >= 1 && effect <= 15) ? key : -1;
+  uint16_t scale = scale_kinds[scale_kind];
+  if (!scale_made) { /* B's eight, from the root up, on into the next octave for the shorter scales */
+    scale_made = 1;
+    for (int d = 0, k = 0; k < 8; d++) {
+      if ((scale >> (d % 12)) & 1) {
+        celp_scale_step[k++] = (uint32_t)(((uint64_t)C3_SAW_STEP * semitones_ratio((key + d) << 16)) >> 16);
+      }
+    }
+  }
+  /* A change of key or kind while quantizing slides the tones there over MORPH_STEPS, all
+   * together and arriving together, the way a gear-driven organ changes speed. */
+  static int last_root = -1, last_kind;
+  static uint32_t morph_left, morph_total;
+  static uint8_t morph_id;
+  if (root >= 0 && last_root >= 0 && (root != last_root || scale_kind != last_kind)) {
+    morph_total = morph_left = (uint32_t)MORPH_STEPS * 2 * tone_samples; /* tone_samples: half a step */
+    morph_id++;
+  }
+  last_root = root;
+  last_kind = scale_kind;
+  morph_left = morph_left > (uint32_t)n ? morph_left - (uint32_t)n : 0;
+  int32_t progress = morph_left ? (int32_t)(65536 - (((uint64_t)morph_left << 16) / morph_total)) : 65536;
+
+  /* oldest first, so a note keeps its place as others come */
+  int order[VOICES], count = 0;
+  for (int i = 0; i < VOICES; i++) {
+    voice_t *v = &voices[i];
+    if (v->instrument != INSTRUMENT_TONES || (v->samples_left == 0 && v->amp <= 0)) {
+      continue;
+    }
+    int j = count++;
+    for (; j > 0 && (int32_t)(voices[order[j - 1]].started_at - v->started_at) > 0; j--) {
+      order[j] = order[j - 1];
+    }
+    order[j] = i;
+  }
+  uint32_t taken[5] = { 0 }; /* MIDI notes, to NOTE_HIGHEST */
+  for (int o = 0; o < count; o++) {
+    voice_t *v = &voices[order[o]];
+    int32_t bend = tone_octaves(v->smooth[PARAM_PITCH]) * 12; /* the pitch knob's, Q16 semitones */
+    int fresh = v->morph_seen != morph_id;
+    v->morph_seen = morph_id;
+    for (int t = 0; t < 2; t++) {
+      int32_t want = 0;
+      int pick = -1;
+      if (root >= 0) {
+        int32_t note = (t ? dtmf_high_note[v->sound % 4] : dtmf_low_note[v->sound / 4]) + bend;
+        /* the scale's nearest note, or the one it has while that's in the scale and within
+         * PICK_HOLD of as near, so a tone between two doesn't flicker */
+        int lo = note >> 16, hi = lo + 1, near = -1;
+        for (int tries = 0; tries < 24 && near < 0; tries++) {
+          int m = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (m >= NOTE_LOWEST && m <= NOTE_HIGHEST && ((scale >> ((m - root + 12) % 12)) & 1)) {
+            near = m;
+          }
+        }
+        int had = v->pick[t];
+        if (had >= 0 && near >= 0 && ((scale >> ((had - root + 12) % 12)) & 1)) {
+          int same = near + ((had - near) % 12 + 12) % 12; /* had's note, an octave of near's */
+          same = same - near > 6 ? same - 12 : same;
+          int32_t d_near = note - (near << 16), d_same = note - (same << 16);
+          d_near = d_near < 0 ? -d_near : d_near;
+          d_same = d_same < 0 ? -d_same : d_same;
+          if (d_same <= d_near + PICK_HOLD && same >= NOTE_LOWEST && same <= NOTE_HIGHEST) {
+            near = same;
+          }
+        }
+        /* then if an older tone has it, the same note an octave away, the nearer side first, and
+         * on through the audible range, but the octave it had while that's free; failing all
+         * those, the nearest other note of the scale that's free */
+        if (had >= 0 && near >= 0 && (had - near) % 12 == 0 && !(taken[had >> 5] & (1U << (had & 31)))) {
+          pick = had;
+        }
+        for (int down = near, up = near + 12; near >= 0 && pick < 0 && (down >= NOTE_LOWEST || up <= NOTE_HIGHEST);) {
+          int m = down >= NOTE_LOWEST && (up > NOTE_HIGHEST || note - (down << 16) <= (up << 16) - note) ? down : up;
+          if (m == down) {
+            down -= 12;
+          } else {
+            up += 12;
+          }
+          if (!(taken[m >> 5] & (1U << (m & 31)))) {
+            pick = m;
+          }
+        }
+        lo = note >> 16, hi = lo + 1;
+        for (int tries = 0; tries < 48 && pick < 0; tries++) {
+          int m = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
+          if (m >= NOTE_LOWEST && m <= NOTE_HIGHEST && ((scale >> ((m - root + 12) % 12)) & 1) &&
+              !(taken[m >> 5] & (1U << (m & 31)))) {
+            pick = m;
+          }
+        }
+        if (pick >= 0) {
+          taken[pick >> 5] |= 1U << (pick & 31);
+          want = (pick << 16) - note;
+        }
+      }
+      int was = v->pick[t];
+      v->pick[t] = (int16_t)pick;
+      if (fresh) { /* where this change of scale slides it from */
+        v->glide_from[t] = was >= 0 || v->glide[t] ? v->glide[t] : want;
+      }
+      if (was < 0 && pick >= 0 && !fresh && v->glide[t] == 0) {
+        v->glide_from[t] = want; /* just quantized: at once */
+      }
+      v->glide[t] = morph_left && pick >= 0 && was >= 0
+                        ? v->glide_from[t] + (int32_t)(((int64_t)(want - v->glide_from[t]) * progress) >> 16)
+                        : want;
+      if (v->glide[t]) {
+        uint32_t *step = t ? &v->high_step : &v->low_step;
+        *step = (uint32_t)(((uint64_t)*step * semitones_ratio(v->glide[t])) >> 16);
+      }
+    }
+  }
+}
+
 /* A block of output, a voice at a time: per sample, everything around the voices cost more than
  * the voices did, a third of the CPU before playing anything. */
 void audio_render_block(int16_t *out, int n)
@@ -765,6 +979,7 @@ void audio_render_block(int16_t *out, int n)
       v->samples_left = 0;
     }
   }
+  quantize_tones(n);
   uint32_t t1 = DWT->CYCCNT;
   render_profile.cycles[2] += t1 - t0;
   uint32_t voice_cycles[VOICES] = { 0 }, t_voices = t1;
@@ -918,21 +1133,36 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
       use = i;
     }
   }
-  /* Otherwise a silent voice, and failing that the one that started longest ago: cutting off
-   * a voice clicks, so never one still sounding while another is free. */
-  for (int i = 0; use < 0 && i < VOICES; i++) {
+  /* Otherwise a silent voice, while the side has fewer than its share sounding, and failing that
+   * the side's own that started longest ago: cutting off a voice clicks, so never one still
+   * sounding while another is free, and never the other side's, whose notes may be long. */
+  int mine = 0;
+  for (int i = 0; i < VOICES; i++) {
+    mine += voices[i].instrument == inst && (voices[i].samples_left > 0 || voices[i].amp > 0 || voices[i].preparing);
+  }
+  for (int i = 0; use < 0 && mine < (inst == INSTRUMENT_DRUMS ? B_VOICES : A_VOICES) && i < VOICES; i++) {
     if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
       use = i;
     }
   }
-  for (int i = 0; use < 0 || i < VOICES; i++) {
-    if (i == VOICES) {
-      __enable_irq();
-      return -1; /* every voice being started: can't happen with fewer than VOICES callers */
+  if (use < 0) {
+    int oldest = -1;
+    for (int i = 0; i < VOICES; i++) {
+      if (voices[i].instrument == inst && !voices[i].preparing &&
+          (oldest < 0 || (int32_t)(voices[i].started_at - voices[oldest].started_at) < 0)) {
+        oldest = i;
+      }
     }
-    if (!voices[i].preparing && (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
+    use = oldest;
+  }
+  for (int i = 0; use < 0 && i < VOICES; i++) { /* the side has none: any free one */
+    if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
       use = i;
     }
+  }
+  if (use < 0) {
+    __enable_irq();
+    return -1; /* every voice taken by the other side's share, or being started */
   }
   voice_t *v = &voices[use];
   v->preparing = 1;
@@ -954,6 +1184,8 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   } else {
     v->low_base = low_steps[s];
     v->high_base = high_steps[s];
+    v->glide[0] = v->glide[1] = 0; /* starting where it would unquantized */
+    v->pick[0] = v->pick[1] = -1; /* and taking its notes at once */
   }
   animate_voice(v, 1);
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
@@ -971,8 +1203,11 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
       __disable_irq();
     }
   }
-  if (held || plain || inst == INSTRUMENT_DRUMS) {
-    v->samples_left = HELD_FOREVER; /* a drum ends with its region */
+  if (held || plain) {
+    v->samples_left = HELD_FOREVER;
+  } else if (inst == INSTRUMENT_DRUMS) { /* its region, or as long as it was held live recording */
+    int value = automation_value(sides[inst].pattern, s, AUTO_KIND_B_LENGTH, step * AUTO_POINTS_PER_STEP, 0, 0);
+    v->samples_left = value < 0 ? length_samples(value, inst, s) : HELD_FOREVER;
   } else {
     int fraction;
     int point = position(&fraction);
@@ -1547,18 +1782,65 @@ static void talk_start(void)
 }
 
 static int message_sync = -1; /* showing SY<n> instead of a number */
+static uint8_t message_glyph[3][3]; /* or these, one after another */
+static int message_glyphs;
+static int flash_ms;          /* these keys' LEDs flash, briefly */
+static uint16_t flash_keys;
+#define FLASH_MS 16 /* at the edge of seeing it */
+#define GLYPH_MESSAGE_MS 700 /* each */
 
 static void show_message(int value)
 {
   message_value = value;
   message_sync = -1;
+  message_glyphs = 0;
   message_ms = MESSAGE_MS;
 }
 
 static void show_sync_mode(void)
 {
   message_sync = sync_mode;
+  message_glyphs = 0;
   message_ms = MESSAGE_MS;
+}
+
+/* A's scale: its root (a flat as a small b after the letter), then maj, pen or bls, and oFF after
+ * those if asked, its key's and kind's keys flashing; or, not on, just oFF. */
+static void show_scale(int on, int off_after)
+{
+  /* by key, C up: the letter and whether it's flat (C# and F# show as Db and Gb) */
+  static const uint8_t letter[12] = { 0x39, 0x5e, 0x5e, 0x79, 0x79, 0x71, 0x3d, 0x3d, 0x77, 0x77, 0x7c, 0x7c };
+  static const uint16_t flats = 0x54a; /* Db Eb Gb Ab Bb */
+  static const uint8_t kinds[3][3] = { { 0x37, 0x77, 0x1e }, { 0x73, 0x79, 0x54 }, { 0x7c, 0x38, 0x6d } };
+  message_sync = -1;
+  if (!on) {
+    message_glyph[0][0] = 0x5c; /* oFF */
+    message_glyph[0][1] = message_glyph[0][2] = 0x71;
+    message_glyphs = 1;
+    message_ms = GLYPH_MESSAGE_MS;
+    return;
+  }
+  int key = (scale_key + kind_root[scale_kind]) % 12; /* the root that sounds */
+  flash_keys = (uint16_t)(1U << (12 + scale_kind));
+  for (int e = 1; e <= 12; e++) {
+    if (effect_root[e] == scale_key) {
+      flash_keys |= (uint16_t)(1U << (e - 1));
+    }
+  }
+  flash_ms = FLASH_MS;
+  message_glyph[0][0] = letter[key];
+  message_glyph[0][1] = (flats >> key) & 1 ? 0x7c : 0;
+  message_glyph[0][2] = 0;
+  for (int i = 0; i < 3; i++) {
+    message_glyph[1][i] = kinds[scale_kind][i];
+  }
+  message_glyphs = 2;
+  if (off_after) {
+    message_glyph[2][0] = 0x5c;
+    message_glyph[2][1] = message_glyph[2][2] = 0x71;
+    message_glyphs = 3;
+  }
+  message_ms = message_glyphs * GLYPH_MESSAGE_MS;
 }
 
 static void cycle_bpm_preset(void)
@@ -1582,26 +1864,32 @@ static struct {
 static uint16_t live_held;
 
 /* Add a sound to the step nearest now, in time, so that this stays right with swing. A tap
- * rounded forward has already played, so the cursor skips it when it gets there. */
+ * rounded forward has already played, so the cursor skips it when it gets there. A tap between
+ * two steps where the sound is already on the other one is that note, played early or late, and
+ * adds nothing. */
 static void record_live(int key)
 {
   __disable_irq();
   uint32_t elapsed = (RTC->CNT - step_start_tick) & _RTC_CNT_MASK;
   uint32_t gap = (next_tick - step_start_tick) & _RTC_CNT_MASK;
-  int target_step = step;
-  int target_pattern = cur.pattern;
-  if (elapsed * 2 >= gap) {
-    target_step = (step + 1) % STEPS;
-    if (target_step == 0 && cur.playing) {
-      target_pattern = cur.chain[next_chain_position(&cur)];
-    }
-    skip_next_step[instrument] |= (uint16_t)(1U << key);
+  int next_step = (step + 1) % STEPS;
+  int next_pattern = next_step == 0 && cur.playing ? cur.chain[next_chain_position(&cur)] : cur.pattern;
+  int forward = elapsed * 2 >= gap;
+  int target_step = forward ? next_step : step, target_pattern = forward ? next_pattern : cur.pattern;
+  uint16_t bit = (uint16_t)(1U << key);
+  if (forward ? (patterns[cur.pattern][step] & bit) : (patterns[next_pattern][next_step] & bit)) {
+    forward = !forward; /* already there */
+    target_step = forward ? next_step : step;
+    target_pattern = forward ? next_pattern : cur.pattern;
   }
-  patterns[target_pattern][target_step] |= (uint16_t)(1U << key);
+  if (forward) {
+    skip_next_step[instrument] |= bit;
+  }
+  patterns[target_pattern][target_step] |= bit;
   live_note[key].pattern = target_pattern;
   live_note[key].step = target_step;
   live_note[key].pressed_at = sample_clock;
-  live_held |= (uint16_t)(1U << key);
+  live_held |= bit;
   __enable_irq();
 }
 
@@ -1612,12 +1900,13 @@ static void record_live_release(int key)
     return;
   }
   live_held &= (uint16_t)~(1U << key);
-  if (instrument != INSTRUMENT_TONES) {
-    return; /* B has no length: a drum plays its whole region */
-  }
   int value = length_value(sample_clock - live_note[key].pressed_at, instrument, key);
-  if (automation_write(live_note[key].pattern, key, KIND(PARAM_LENGTH, instrument),
-                       live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
+  int kind = KIND(PARAM_LENGTH, instrument);
+  if (instrument == INSTRUMENT_DRUMS) { /* B: 0 and over are the whole region, whatever the speed */
+    kind = AUTO_KIND_B_LENGTH;
+    value = value < 0 ? value : 0;
+  }
+  if (automation_write(live_note[key].pattern, key, kind, live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
     show_message(962);
   } else {
     show_message(length_percent(value, instrument, key));
@@ -1675,7 +1964,17 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   if (held & KEY_FX) {
     live_fx = key + 1;
     live_fx_key = key;
-    show_message(key + 1);
+    if (instrument == INSTRUMENT_TONES) { /* the scale, held until FX + 16 */
+      __disable_irq();
+      if (key + 1 < FX_OFF) {
+        scale_pick(key + 1);
+      }
+      scale_latched = key + 1 < FX_OFF;
+      __enable_irq();
+      show_scale(key + 1 < FX_OFF, 0);
+    } else {
+      show_message(key + 1);
+    }
     return;
   }
   if ((held & KEY_SOUND) && (held & KEY_PATTERN)) {
@@ -1705,6 +2004,11 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   } else if (write_mode) {
     patterns[cur.pattern][key] ^= 1U << sound;
     if (patterns[cur.pattern][key] & (1U << sound)) {
+      /* on B, a note set by hand plays its whole region, whatever was live recorded there */
+      if (instrument == INSTRUMENT_DRUMS &&
+          automation_value(cur.pattern, sound, AUTO_KIND_B_LENGTH, key * AUTO_POINTS_PER_STEP, 0, 0)) {
+        automation_write(cur.pattern, sound, AUTO_KIND_B_LENGTH, key * AUTO_POINTS_PER_STEP, 0);
+      }
       trigger(sound);
     }
   } else {
@@ -1741,6 +2045,11 @@ static void update_leds(uint32_t held)
   }
   if (playing) {
     levels[step] = LED_MED;
+  }
+  for (int i = 0; flash_ms > 0 && i < 16; i++) {
+    if (flash_keys & (1U << i)) {
+      levels[i] = LED_FLASH;
+    }
   }
   for (int i = 0; i < 16; i++) {
     led_level[i] = levels[i];
@@ -1832,6 +2141,10 @@ static void draw_frame(void)
   lcd_clear();
   if (message_ms > 0 && message_sync >= 0) {
     lcd_glyphs(GLYPH_S, GLYPH_Y, lcd_digit_glyph(message_sync));
+  } else if (message_ms > 0 && message_glyphs) {
+    int shown = message_glyphs - (message_ms + GLYPH_MESSAGE_MS - 1) / GLYPH_MESSAGE_MS;
+    const uint8_t *g = message_glyph[shown < 0 ? 0 : shown];
+    lcd_glyphs(g[0], g[1], g[2]);
   } else if (message_ms <= 0 && talk_show_ms > 0) {
     int minutes = (int)(clock_seconds / 60), hours24 = minutes / 60 % 24, hours = hours24 % 12;
     lcd_time(hours ? hours : 12, minutes % 60);
@@ -2036,21 +2349,24 @@ static void record_knob_disarm(void)
   }
 }
 
-/* Sounds of an instrument with a note sounding now. */
-static uint16_t sounding(int inst)
+/* Sounds of an instrument with a note sounding now, by the pattern each started in, whose
+ * recorded moves it plays (and so whose a knob records onto). */
+static void sounding(int inst, uint16_t by_pattern[PATTERNS])
 {
-  uint16_t sounds = 0;
-
+  for (int p = 0; p < PATTERNS; p++) {
+    by_pattern[p] = 0;
+  }
   for (int i = 0; i < VOICES; i++) {
     voice_t *v = &voices[i];
     if (v->instrument == inst && !v->plain && v->sound >= 0 && (v->samples_left > 0 || v->amp > 0)) {
-      sounds |= (uint16_t)(1U << v->sound);
+      by_pattern[v->pattern] |= (uint16_t)(1U << v->sound);
     }
   }
-  return sounds;
 }
 
-static void record_knob(int param, int knob, uint16_t sounds, int holding_write, int *write_used)
+/* sounds: by pattern, or 0 for the current pattern's `sounds` */
+static void record_knob(int param, int knob, uint16_t sounds, const uint16_t *by_pattern,
+                        int holding_write, int *write_used)
 {
   int *active_ms = knob_active_ms;
   int fraction, point;
@@ -2092,20 +2408,24 @@ static void record_knob(int param, int knob, uint16_t sounds, int holding_write,
   last_point[param] = point;
 
   int full = 0;
-  for (int s = 0; s < SOUNDS; s++) {
-    if (sounds & (1U << s)) {
+  for (int p = 0; p < PATTERNS; p++) {
+    uint16_t these = by_pattern ? by_pattern[p] : (p == this_pattern ? sounds : 0);
+    for (int s = 0; these && s < SOUNDS; s++) {
+      if (!(these & (1U << s))) {
+        continue;
+      }
       recording_value[instrument][s][param] = (int8_t)value;
       recording_on[instrument][s][param] = 1;
       /* Through the point ahead too, which the sound is already blending toward: the next
        * reading writes from there on anyway. */
       for (int i = 0; i <= count; i++) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
+        full |= automation_write(p, s, KIND(param, instrument), (from + i) % AUTO_POINTS, value);
       }
       /* Length is read as a note starts, which the cursor has passed by the time the knob is
        * read: set it at this step's start, and on the note sounding now. */
       if (param == PARAM_LENGTH && instrument == INSTRUMENT_TONES) {
-        full |= automation_write(this_pattern, s, KIND(param, instrument), step_start, value);
-        if (on_step & (1U << s)) {
+        full |= automation_write(p, s, KIND(param, instrument), step_start, value);
+        if (p == this_pattern && (on_step & (1U << s))) {
           retime_voice(s, value);
         }
       }
@@ -2603,6 +2923,9 @@ int main(void)
     if (pressed & KEY_PATTERN) {
       chain_started = 0;
     }
+    if ((pressed & KEY_FX) && instrument == INSTRUMENT_TONES) {
+      show_scale(scale_latched, 0); /* the scale, or oFF */
+    }
     if (released & KEY_FX) {
       live_fx = 0;
       live_fx_key = -1;
@@ -2793,7 +3116,7 @@ int main(void)
             }
           }
           if (tweak_records) {
-            record_knob(k, value, (uint16_t)numbers, 1, &write_used);
+            record_knob(k, value, (uint16_t)numbers, 0, 1, &write_used);
           } else {
             show_message(deviation < 0 ? -deviation : deviation);
           }
@@ -2812,12 +3135,16 @@ int main(void)
       static int record_ms;
       if (++record_ms >= KNOB_MS) {
         int holding = (keys & KEY_WRITE) != 0;
-        uint16_t sounds = holding ? sounding(instrument) : (uint16_t)(1U << sound);
+        uint16_t by_pattern[PATTERNS];
+        if (holding) {
+          sounding(instrument, by_pattern);
+        }
+        uint16_t sounds = (uint16_t)(1U << sound);
         record_ms = 0;
         /* Filtered: single readings jump past KNOB_NOISE every second or two, and further as
          * notes start, which would stamp a resting knob's position into the pattern. */
-        record_knob(0, knob_filtered(0), sounds, holding, &write_used);
-        record_knob(1, knob_filtered(1), sounds, holding, &write_used);
+        record_knob(0, knob_filtered(0), sounds, holding ? by_pattern : 0, holding, &write_used);
+        record_knob(1, knob_filtered(1), sounds, holding ? by_pattern : 0, holding, &write_used);
       }
     } else if (!tweak_records) {
       record_knob_disarm();
@@ -2876,6 +3203,9 @@ int main(void)
     audio_poll_plug();
     if (message_ms > 0) {
       message_ms--;
+    }
+    if (flash_ms > 0) {
+      flash_ms--;
     }
     if (tape_ms > 0) {
       tape_ms--;

@@ -906,15 +906,14 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
 
 /* futel's effects on B, 1-15 (anything else is none). clock is in samples.
  *   1-4     morph 60% toward "ah", "ee", "er" and "oo"
- *   5-12    talkboxes on a scale's notes: 9-12 its first four, low to high, then 5-8 the rest up
- *           to the octave
+ *   5-12    talkboxes on a scale's eight notes from its root up: 9-12 the first four, 5-8 the rest
  *   13      a talkbox playing side A's sound
  *   14      a whisper: pink noise for the voice
  *   15      the vocal tract held for 320ms at a time */
 enum { CELP_FX_SIDE_A = 13 };
 
 /* The talkboxes' notes, the scale's eight from low to high, in Q32 cycles a sample: C major from
- * C3 (130.81Hz) to C4 until something sets another scale. */
+ * C3 (130.81Hz) to C4 until futel sets side A's scale. */
 static uint32_t celp_scale_step[8] = { 70229587, 78830046, 88483735, 93745252,
                                        105225488, 118111616, 132575807, 140459174 };
 
