@@ -594,6 +594,8 @@ volatile struct {
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
  * depends on its speed and formants. 0 once it's fading out. */
+#define B_VOICES 3 /* the most B plays at once, about what its CPU allows with long phrases */
+#define A_VOICES (VOICES - 1) /* A leaves B one at least */
 #define LOAD_BUDGET 36000 /* of 65536: room left for the mixing, and pieces starting together */
 static int32_t voice_load(const voice_t *v)
 {
@@ -1035,9 +1037,25 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
       use = i;
     }
   }
-  /* Otherwise a silent voice, and failing that the one that started longest ago: cutting off
-   * a voice clicks, so never one still sounding while another is free. */
+  /* Otherwise a silent voice, while the side has fewer than its share sounding, and failing that
+   * the side's own that started longest ago: cutting off a voice clicks, so never one still
+   * sounding while another is free, and never the other side's, whose notes may be long. */
+  int mine = 0;
+  for (int i = 0; i < VOICES; i++) {
+    mine += voices[i].instrument == inst && (voices[i].samples_left > 0 || voices[i].amp > 0 || voices[i].preparing);
+  }
+  for (int i = 0; use < 0 && mine < (inst == INSTRUMENT_DRUMS ? B_VOICES : A_VOICES) && i < VOICES; i++) {
+    if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
+      use = i;
+    }
+  }
   for (int i = 0; use < 0 && i < VOICES; i++) {
+    if (voices[i].instrument == inst && !voices[i].preparing &&
+        (use < 0 || (int32_t)(voices[i].started_at - voices[use].started_at) < 0)) {
+      use = i;
+    }
+  }
+  for (int i = 0; use < 0 && i < VOICES; i++) { /* the side has none: any free one */
     if (voices[i].samples_left == 0 && voices[i].amp <= 0 && !voices[i].preparing) {
       use = i;
     }
@@ -1731,26 +1749,32 @@ static struct {
 static uint16_t live_held;
 
 /* Add a sound to the step nearest now, in time, so that this stays right with swing. A tap
- * rounded forward has already played, so the cursor skips it when it gets there. */
+ * rounded forward has already played, so the cursor skips it when it gets there. A tap between
+ * two steps where the sound is already on the other one is that note, played early or late, and
+ * adds nothing. */
 static void record_live(int key)
 {
   __disable_irq();
   uint32_t elapsed = (RTC->CNT - step_start_tick) & _RTC_CNT_MASK;
   uint32_t gap = (next_tick - step_start_tick) & _RTC_CNT_MASK;
-  int target_step = step;
-  int target_pattern = cur.pattern;
-  if (elapsed * 2 >= gap) {
-    target_step = (step + 1) % STEPS;
-    if (target_step == 0 && cur.playing) {
-      target_pattern = cur.chain[next_chain_position(&cur)];
-    }
-    skip_next_step[instrument] |= (uint16_t)(1U << key);
+  int next_step = (step + 1) % STEPS;
+  int next_pattern = next_step == 0 && cur.playing ? cur.chain[next_chain_position(&cur)] : cur.pattern;
+  int forward = elapsed * 2 >= gap;
+  int target_step = forward ? next_step : step, target_pattern = forward ? next_pattern : cur.pattern;
+  uint16_t bit = (uint16_t)(1U << key);
+  if (forward ? (patterns[cur.pattern][step] & bit) : (patterns[next_pattern][next_step] & bit)) {
+    forward = !forward; /* already there */
+    target_step = forward ? next_step : step;
+    target_pattern = forward ? next_pattern : cur.pattern;
   }
-  patterns[target_pattern][target_step] |= (uint16_t)(1U << key);
+  if (forward) {
+    skip_next_step[instrument] |= bit;
+  }
+  patterns[target_pattern][target_step] |= bit;
   live_note[key].pattern = target_pattern;
   live_note[key].step = target_step;
   live_note[key].pressed_at = sample_clock;
-  live_held |= (uint16_t)(1U << key);
+  live_held |= bit;
   __enable_irq();
 }
 
