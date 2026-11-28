@@ -24,8 +24,11 @@
  *                        playing, it records onto each step it's held over, 16 clearing them.
  *                        Effects on B change the speech as it's made: 1-4 morph its vowels
  *                        toward "ah", "ee", "er" and "oo", 5-12 are talkboxes on the notes of
- *                        a scale (C major: 9-12 C D E F, 5-8 G A B C), 13 a talkbox playing
- *                        side A, 14 whispers, and 15 freezes the vocal tract for 320ms at a time.
+ *                        a scale (side A's, from C major: 9-12 C D E F, 5-8 G A B C), 13 a
+ *                        talkbox playing side A, 14 whispers, and 15 freezes the vocal tract for
+ *                        320ms at a time. On A, 1-12 quantize the tones to a key (9-12 C G D A,
+ *                        5-8 E B F# C#, 1-4 Ab Eb Bb F) and 13-15 to major, pentatonic or blues;
+ *                        each holds the other's last choice.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -737,13 +740,17 @@ static void render_tone(voice_t *v, int32_t *acc, int n)
   v->high_phase = high;
 }
 
-/* Effects on A quantize its tones: 1-12 to the major scales, 9 C major and on round the circle of
- * fifths (9-12 C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F). Each tone glides to the nearest note of
- * the scale that no older tone has (so the low and high of a pair, and chords, land on separate
- * notes), and glides back when the effect lets go. B's talkboxes play the scale last chosen. */
+/* Effects on A quantize its tones: 1-12 pick the key, 9 C and on round the circle of fifths (9-12
+ * C G D A, 5-8 E B F# C#, 1-4 Ab Eb Bb F), in the kind of scale last picked; 13-15 pick the kind,
+ * major, pentatonic or blues, in the key last picked. Both stay picked when the effect lets go,
+ * and start as C major. Each tone moves to the nearest note of the scale that no older tone has (so
+ * the low and high of a pair, and chords, land on separate notes), and back when the effect lets
+ * go. B's talkboxes play the scale last picked. */
 static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9 }; /* by effect */
-#define MAJOR_SCALE 0xab5 /* by semitone above the root: 0 2 4 5 7 9 11 */
-#define GLIDE_SHIFT 5 /* a block (1.4ms) goes 1/32 of the way: about 45ms to most of it */
+/* By semitone above the root: major 0 2 4 5 7 9 11, pentatonic 0 2 4 7 9, blues 0 2 3 4 7 9 (a
+ * major key's: the same notes as its relative minor's blues scale) */
+static const uint16_t scale_kinds[3] = { 0xab5, 0x295, 0x29d };
+#define GLIDE_SHIFT 0 /* 0 moves at once; n goes 1/2^n of the way a block (1.4ms) */
 /* The DTMF pairs' pitches, low then high, in Q16 MIDI notes (69 is A440) */
 static const int32_t dtmf_low_note[4] = { 5043904, 5156914, 5271729, 5384457 };
 static const int32_t dtmf_high_note[4] = { 5668790, 5782119, 5895955, 6009874 };
@@ -762,19 +769,26 @@ static uint32_t exp2_fine(int32_t x)
 
 static uint32_t semitones_ratio(int32_t q16)
 {
-  return exp2_fine((int32_t)(((int64_t)q16 + (q16 < 0 ? -6 : 6)) / 12));
+  return exp2_fine((int32_t)(((int64_t)q16 * 357913941 + (1LL << 31)) >> 32)); /* / 12, no divide */
 }
 
 static void quantize_tones(void)
 {
   int effect = fx_now(INSTRUMENT_TONES);
-  int root = effect >= 1 && effect <= 12 ? effect_root[effect] : -1;
-  static int scale_root = 0; /* B's talkboxes: C major until A picks another */
-  if (root >= 0 && root != scale_root) {
-    scale_root = root;
+  static int key, kind, made = 1; /* C major; made: B's talkboxes have it */
+  if (effect >= 1 && effect <= 15) {
+    int k = effect <= 12 ? effect_root[effect] : key, s = effect <= 12 ? kind : effect - 13;
+    made &= k == key && s == kind;
+    key = k;
+    kind = s;
+  }
+  int root = effect >= 1 && effect <= 15 ? key : -1;
+  uint16_t scale = scale_kinds[kind];
+  if (!made) { /* B's eight, from the root up, on into the next octave for the shorter scales */
+    made = 1;
     for (int d = 0, k = 0; k < 8; d++) {
-      if ((MAJOR_SCALE >> (d % 12)) & 1 || d == 12) {
-        celp_scale_step[k++] = (uint32_t)(((uint64_t)C3_SAW_STEP * semitones_ratio((root + d) << 16)) >> 16);
+      if ((scale >> (d % 12)) & 1) {
+        celp_scale_step[k++] = (uint32_t)(((uint64_t)C3_SAW_STEP * semitones_ratio((key + d) << 16)) >> 16);
       }
     }
   }
@@ -795,7 +809,7 @@ static void quantize_tones(void)
   for (int o = 0; o < count; o++) {
     voice_t *v = &voices[order[o]];
     /* the pitch knob's bend (its smoothed value, 256 a step of 127 to the octave), Q16 semitones */
-    int32_t bend = (int32_t)(((int64_t)v->smooth[PARAM_PITCH] * 12 * 256) / 127);
+    int32_t bend = (int32_t)(((int64_t)v->smooth[PARAM_PITCH] * 1585131) >> 16); /* * 12 * 256 / 127 */
     for (int t = 0; t < 2; t++) {
       int32_t want = 0;
       if (root >= 0) {
@@ -803,7 +817,7 @@ static void quantize_tones(void)
         int lo = note >> 16, hi = lo + 1, pick = -1;
         for (int tries = 0; tries < 24 && pick < 0; tries++) { /* outward from the tone */
           int n = (note - (lo << 16)) <= ((hi << 16) - note) ? lo-- : hi++;
-          if (n >= 0 && n < 128 && ((MAJOR_SCALE >> ((n - root + 12) % 12)) & 1) &&
+          if (n >= 0 && n < 128 && ((scale >> ((n - root + 12) % 12)) & 1) &&
               !(taken[n >> 5] & (1U << (n & 31)))) {
             pick = n;
           }
@@ -814,7 +828,7 @@ static void quantize_tones(void)
         }
       }
       int32_t d = want - v->glide[t];
-      v->glide[t] += (d >> GLIDE_SHIFT) + (d > 0) - (d < 0);
+      v->glide[t] += GLIDE_SHIFT ? (d >> GLIDE_SHIFT) + (d > 0) - (d < 0) : d;
       if (v->glide[t]) {
         uint32_t *step = t ? &v->high_step : &v->low_step;
         *step = (uint32_t)(((uint64_t)*step * semitones_ratio(v->glide[t])) >> 16);
