@@ -64,7 +64,7 @@ function kitRecordings() {
     return {
       x: prepared,
       length: prepared.length,
-      names: cuts.length ? [...cuts, 0].map((_, z) => `${base} ${z + 1}`) : [base],
+      names: celp.keyNames(base, cuts.length + 1),
       cuts: cuts.map((c) => celp.rint((c - begin) * celp.RATE / rate)),
     };
   });

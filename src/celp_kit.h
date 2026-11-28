@@ -1931,17 +1931,17 @@ static const celp_frame_t celp_clip_frames[CELP_CLIP_FRAMES] = {
   { { -56, -13, -55, 5, 8, 65, -7, -13, -3, 21 }, { { 107, 250, 381 }, { 75, 250, 33265 }, { 119, 139, 33251 }, { 63, 31, 32883 } } },
   { { -51, 26, -14, 9, -6, 4, -3, 2, -1, 1 }, { { 47, 15, 155 }, { 87, 15, 210 }, { 124, 15, 32842 }, { 123, 31, 10 } } },
 };
-/* The kit futel plays without one in its flash area: welcome to futel, if youd like to make a call 1, if youd like to make a call 2, you are too late, we're sorry, your call did not go through, will you please hang up, what is my number, this is a recording, please make a note of it, I read you, In New York City, this mission is too important, bass, groovy_17, groovy_18 */
+/* The kit futel plays without one in its flash area: welcome to futel, if youd like to make 1, if youd like to make 2, you are too late, we're sorry, your call did not go through, will you please hang up, what is my number, this is a recording, please make a note of it, I read you, In New York City, this mission is too important, bass, groovy_17, groovy_18 */
 static const struct {
   kit_header_t h;
   celp_frame_t f[888];
 } celp_default_kit = {
-  { KIT_MAGIC, 23744, 0x5882e971U, 0xb5beU, 888,
+  { KIT_MAGIC, 23744, 0x9ffedd6fU, 0xb5beU, 888,
     { 0, 13600, 27686, 38880, 47520, 53600, 65760, 73280, 80160, 90400, 99680, 105440, 114880, 128800, 133280, 137760 },
     { 13326, 27686, 38676, 47233, 53283, 65537, 72989, 79946, 90166, 99505, 105263, 114612, 128574, 133063, 137459, 141920 },
     { 0, 13600, 13600, 38880, 47520, 53600, 65760, 73280, 80160, 90400, 99680, 105440, 114880, 128800, 133280, 137760 },
     { 13326, 38676, 38676, 47233, 53283, 65537, 72989, 79946, 90166, 99505, 105263, 114612, 128574, 133063, 137459, 141920 },
-    { "welcome to futel", "if youd like to make a ", "if youd like to make a ", "you are too late", "we're sorry", "your call did not go th", "will you please hang up", "what is my number", "this is a recording", "please make a note of i", "I read you", "In New York City", "this mission is too imp", "bass", "groovy_17", "groovy_18" } },
+    { "welcome to futel", "if youd like to make 1", "if youd like to make 2", "you are too late", "we're sorry", "your call did not go th", "will you please hang up", "what is my number", "this is a recording", "please make a note of i", "I read you", "In New York City", "this mission is too imp", "bass", "groovy_17", "groovy_18" } },
   {
     { { -105, 103, -39, -45, -13, 22, 16, 16, -1, -15 }, { { 20, 15, 33146 }, { 74, 254, 32972 }, { 60, 254, 33226 }, { 64, 251, 311 } } },
     { { -103, 106, -25, -38, -23, 28, 13, 10, 3, -13 }, { { 74, 204, 15 }, { 70, 220, 373 }, { 69, 253, 455 }, { 143, 156, 33009 } } },

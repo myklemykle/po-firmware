@@ -584,6 +584,23 @@ export function nameBytes(name) {
   return b.subarray(0, n);
 }
 
+/* The names of the keys a recording called title covers: itself on one key, numbered on more, cut
+ * short to leave room for the number. */
+export function keyNames(title, keys) {
+  if (keys === 1) return [title];
+  return Array.from({ length: keys }, (_, z) => {
+    const number = ` ${z + 1}`;
+    let short = title;
+    while (new TextEncoder().encode(short + number).length > KIT_NAME - 1) short = short.slice(0, -1);
+    return short.trimEnd() + number;
+  });
+}
+
+/* And the title back from them. */
+export function titleOf(names) {
+  return names.length > 1 ? names[0].replace(/ 1$/, "") : names[0];
+}
+
 /* CRC-32, as zlib's crc32() and kit.h's kit_crc32(). */
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
