@@ -42,10 +42,21 @@
  *   bpm + right knob     set the tempo
  *   bpm + left knob      set the swing, shown as 0-95
  *   bpm + number         set the volume
- *   solo + bpm           sync: SY0 (own clock) or SY4 (follow 2 pulses per beat on the left of
- *                        line in, as stock), shown as SY0/SY4. SY4 is only offered with something
- *                        in the jack, and pulling it out goes back to SY0. In SY4, play waits for
- *                        the first pulse to start the bar.
+ *   solo + bpm           sync mode, SY0-SY5 as stock, each a press. Sync is 2 pulses per beat
+ *                        on the left channel; the other side of the jack is stereo sound, or
+ *                        mono sound on the right:
+ *                                 line in          line out
+ *                          SY0    stereo           stereo        own clock
+ *                          SY1    stereo           mono/sync     own clock, sent
+ *                          SY2    sync             stereo        following
+ *                          SY3    sync             mono/sync     following, passed on
+ *                          SY4    mono/sync        stereo        following
+ *                          SY5    mono/sync        mono/sync     following, passed on
+ *                        Sound in comes out mixed with ours. The following modes are only
+ *                        offered with something in the line-in jack, and pulling it out goes
+ *                        to SY0 or SY1, whichever sends what this one did. Following, play waits
+ *                        for the first pulse to start the bar. Pulses go out on the even steps
+ *                        while playing
  *   sound + pattern      switch instrument, between A and B, on letting go unless play was
  *                        pressed meanwhile
  *   sound + knobs, on B  trim the selected sound: left moves its start, right its end, anywhere
@@ -237,13 +248,15 @@ static volatile int swing; /* percent */
 static volatile uint32_t samples_into_step, samples_this_step;
 static volatile uint32_t sample_clock;
 
-/* Sync in (SY4): pulses on the line in's left channel, two a beat as Pocket Operators send them,
+/* Sync in (SY2-SY5): pulses on the line in's left channel, two a beat as Pocket Operators send them,
  * drive the even steps. The odd step between falls at half the last gap between pulses, with
  * swing. Without pulses the sequence holds where it is. Play arms it, and the first pulse after
  * starts the bar; the Play LED lights meanwhile, so a Pocket Integrator starts sending. */
 #define SYNC_GAP_MIN (SAMPLE_RATE / 20) /* 50ms: 300 BPM */
 #define SYNC_GAP_MAX (SAMPLE_RATE * 2)  /* 2s: 15 BPM */
-static int sync_mode;                     /* 0 (SY0: our own clock) or 4 (SY4: follow sync in) */
+static int sync_mode;                     /* SY0-SY5 */
+#define FOLLOWING (sync_mode >= 2)        /* SY2-SY5: steps from sync in */
+#define SENDING (sync_mode & 1)           /* SY1, SY3, SY5: sync out on line out's left */
 static volatile int sync_waiting;         /* playing, until the first pulse starts the bar */
 static volatile int sync_timer_armed;     /* the odd step between pulses is scheduled */
 static volatile int sync_pulse_pending;   /* for the RTC interrupt to act on */
@@ -1329,6 +1342,9 @@ static void schedule_next_step(void)
 static void fire_step(void)
 {
   samples_into_step = 0;
+  if (!(step & 1)) {
+    audio_send_sync_pulse(); /* SY1, SY3 and SY5 send it */
+  }
   int talkbox = sides[INSTRUMENT_TONES].playing && sides[INSTRUMENT_DRUMS].playing &&
                 fx_now(INSTRUMENT_DRUMS) == CELP_FX_SIDE_A;
   int b_notes = 0;
@@ -1389,7 +1405,7 @@ void audio_sync_pulse(uint32_t at)
   if (gap <= SYNC_GAP_MAX) {
     sync_gap = gap;
   }
-  if (sync_mode) {
+  if (FOLLOWING) {
     sync_pulse_pending = 1;
     NVIC_SetPendingIRQ(RTC_IRQn);
   }
@@ -1466,7 +1482,7 @@ void RTC_IRQHandler(void)
   RTC->IFC = flags & (RTC_IF_COMP0 | RTC_IF_COMP1); /* COMP1 only wakes the CPU from sleep */
   if (sync_pulse_pending) {
     sync_pulse_pending = 0;
-    if (playing && sync_mode) {
+    if (playing && FOLLOWING) {
       on_sync_pulse();
       return; /* any COMP0 seen here was for the old schedule */
     }
@@ -1474,7 +1490,7 @@ void RTC_IRQHandler(void)
   if (!(flags & RTC_IF_COMP0) || !playing) {
     return;
   }
-  if (sync_mode) {
+  if (FOLLOWING) {
     if (!sync_timer_armed) {
       return;
     }
@@ -1483,7 +1499,7 @@ void RTC_IRQHandler(void)
   }
   advance_step();
   fire_step();
-  if (!sync_mode) {
+  if (!FOLLOWING) {
     schedule_next_step();
   }
 }
@@ -1502,7 +1518,7 @@ static void start(int which)
   }
   step = 0;
   skip_next_step[0] = skip_next_step[1] = 0;
-  if (sync_mode) {
+  if (FOLLOWING) {
     /* Step 0 waits for the first pulse. */
     sync_waiting = 1;
     sync_timer_armed = 0;
@@ -1542,16 +1558,22 @@ static void stop_all(void)
   NVIC_EnableIRQ(RTC_IRQn);
 }
 
-/* SY0 or SY4. Playing, SY0 carries on from here on our own clock; SY4 waits for the next pulse. */
+/* SY0-SY5. Playing, going to our own clock carries on from here; following waits for the next
+ * pulse. */
 static void set_sync_mode(int mode)
 {
+  static const uint8_t thru[6] = {
+    AUDIO_THRU_STEREO, AUDIO_THRU_STEREO, AUDIO_THRU_OFF, AUDIO_THRU_OFF, AUDIO_THRU_RIGHT, AUDIO_THRU_RIGHT,
+  };
   NVIC_DisableIRQ(RTC_IRQn);
-  int was = sync_mode;
+  int was_following = FOLLOWING;
   sync_mode = mode;
   sync_timer_armed = 0;
-  if (!mode) {
+  audio_set_thru(thru[mode]);
+  audio_set_sync_out(SENDING);
+  if (!FOLLOWING) {
     set_bpm(bpm);
-    if (playing && was) {
+    if (playing && was_following) {
       sync_waiting = 0;
       tick_fraction = 0;
       next_tick = RTC->CNT;
@@ -2179,7 +2201,7 @@ static void draw_frame(void)
     lcd_cell(CELL_AM, hours24 < 12);
     lcd_cell(CELL_PM, hours24 >= 12);
   } else {
-    lcd_digits(message_ms > 0 ? message_value : sync_mode ? sync_bpm() : bpm);
+    lcd_digits(message_ms > 0 ? message_value : FOLLOWING ? sync_bpm() : bpm);
   }
 
   static int play_lit;
@@ -2853,6 +2875,7 @@ int main(void)
     delay_us(1000000);
   }
   audio_init();
+  audio_set_thru(AUDIO_THRU_STEREO); /* SY0's */
 #ifdef CELP_BENCH
   celp_benchmark();
 #endif
@@ -2925,7 +2948,10 @@ int main(void)
     static int idle_ms;
     if (keys || playing || talk.active) {
       idle_ms = 0;
-    } else if (++idle_ms >= SLEEP_MS) {
+    } else if (++idle_ms >= SLEEP_MS || (futel_mailbox >> 24) == 0xC3) {
+      if ((futel_mailbox >> 24) == 0xC3) {
+        futel_mailbox = 0x3CUL << 24; /* a debugger asked for sleep now: answered before it */
+      }
       sleep_until_key();
       idle_ms = 0;
       continue;
@@ -3049,15 +3075,19 @@ int main(void)
       left_start = knob_read(KNOB_LEFT);
       right_start = knob_read(KNOB_RIGHT);
     }
-    /* Solo + bpm: sync mode. SY4 (follow sync in) only with something in the line-in jack, as
-     * on stock firmware; pulling it out goes back to SY0. */
+    /* Solo + bpm: the next sync mode, skipping those that follow sync in without something in
+     * the line-in jack, as on stock firmware; pulling it out keeps what's sent. */
     if ((pressed & KEY_BPM) && (keys & KEY_SOLO)) {
       bpm_used = 1;
-      set_sync_mode(sync_mode == 0 && audio_line_in_plugged() ? 4 : 0);
+      int next = (sync_mode + 1) % 6;
+      if (next >= 2 && !audio_line_in_plugged()) {
+        next = 0;
+      }
+      set_sync_mode(next);
       show_sync_mode();
     }
-    if (sync_mode && !audio_line_in_plugged()) {
-      set_sync_mode(0);
+    if (FOLLOWING && !audio_line_in_plugged()) {
+      set_sync_mode(SENDING);
       show_sync_mode();
     }
     if ((keys & KEY_BPM) && ++knob_ms >= KNOB_MS) {
@@ -3182,6 +3212,8 @@ int main(void)
     }
 
     /* A debugger's way to edit patterns: write futel_mailbox over SWD while stopped.
+     *   0xC3 << 24                             sleep now, as if left for SLEEP_MS; answers
+     *                                          0x3C << 24. 0xC1 or 0xC2 wakes it
      *   0xC1 << 24 | params << 16 | patterns   clear B's recorded moves: params bit 0 speed,
      *                                          bit 1 formants; patterns a mask, bit 0 pattern 1
      * Answers 0x1C << 24 | lanes cleared, and saves. */
