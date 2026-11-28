@@ -28,8 +28,9 @@
  *                        talkbox playing side A, 14 whispers, and 15 freezes the vocal tract for
  *                        320ms at a time. On A, 1-12 quantize the tones to a key (9-12 C G D A,
  *                        5-8 E B F# C#, 1-4 Ab Eb Bb F) and 13-15 to major, pentatonic or blues,
- *                        each keeping the other's last choice, until FX + 16; the screen shows
- *                        the key, then maj, pen or bls, or oFF.
+ *                        each keeping the other's last choice, until FX + 16; pentatonic is on
+ *                        the key's fourth and blues on its fifth, so 13-15 walk I, IV and V. The
+ *                        screen shows the root, then maj, pen or bls, or oFF.
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -435,6 +436,23 @@ static int smoothed(int32_t value)
   return (value + 128) >> 8;
 }
 
+static uint32_t exp2_fine(int32_t x);
+
+/* A's pitch knob, from its smoothed value (256 a step), in Q16 octaves: up to one up, and down one
+ * octave over the first 48 steps as it always went, then faster, to four down at the end, for
+ * bass. */
+#define PITCH_KNEE 24770 /* 48 steps of 127, Q16 */
+#define PITCH_CURVE 1985 /* Q8: what takes the rest down to four octaves */
+static int32_t tone_octaves(int32_t smooth)
+{
+  int32_t x = (int32_t)(((int64_t)smooth * 132104) >> 16); /* / (127 * 256), Q16 */
+  if (x >= -PITCH_KNEE) {
+    return x;
+  }
+  int32_t past = -x - PITCH_KNEE;
+  return x - (int32_t)(((((int64_t)past * past) >> 16) * PITCH_CURVE) >> 8);
+}
+
 static void animate_voice(voice_t *v, int snap)
 {
   int fraction;
@@ -443,7 +461,6 @@ static void animate_voice(voice_t *v, int snap)
   int32_t *pitch = &v->smooth[PARAM_PITCH];
 
   *pitch = snap ? target : *pitch + ((target - *pitch) >> SMOOTHING_SHIFT);
-  uint32_t ratio = pitch_ratio[smoothed(*pitch) + 127];
   if (v->instrument == INSTRUMENT_DRUMS) {
     int32_t *filter = &v->smooth[PARAM_FILTER];
     target = param_target(v, PARAM_FILTER, point, fraction);
@@ -460,6 +477,7 @@ static void animate_voice(voice_t *v, int snap)
     v->speed = knob_speed(speed_knob);
     v->formant = (int8_t)smoothed(*pitch);
   } else {
+    uint32_t ratio = exp2_fine(tone_octaves(*pitch));
     v->low_step = (uint32_t)(((uint64_t)v->low_base * ratio) >> 16);
     v->high_step = (uint32_t)(((uint64_t)v->high_base * ratio) >> 16);
   }
@@ -769,6 +787,9 @@ static const uint8_t effect_root[13] = { 0, 8, 3, 10, 5, 4, 11, 6, 1, 0, 7, 2, 9
 /* By semitone above the root: major 0 2 4 5 7 9 11, pentatonic 0 2 4 7 9, blues 0 2 3 4 7 9 (a
  * major key's: the same notes as its relative minor's blues scale) */
 static const uint16_t scale_kinds[3] = { 0xab5, 0x295, 0x29d };
+/* and each kind's root above the key: pentatonic on the fourth, blues on the fifth, so 13-15
+ * walk I, IV and V */
+static const uint8_t kind_root[3] = { 0, 5, 7 };
 #define NOTE_LOWEST 16  /* E0, 21Hz: the scales run through the audible range */
 #define NOTE_HIGHEST 135 /* D#10, 19.9kHz */
 #define MORPH_STEPS 4 /* a change of scale slides every tone to it over this many steps */
@@ -811,7 +832,7 @@ static void quantize_tones(int n)
   if (effect >= 1 && effect <= 15) { /* the track's */
     scale_pick(effect);
   }
-  int key = scale_key;
+  int key = (scale_key + kind_root[scale_kind]) % 12;
   int root = scale_latched || (effect >= 1 && effect <= 15) ? key : -1;
   uint16_t scale = scale_kinds[scale_kind];
   if (!scale_made) { /* B's eight, from the root up, on into the next octave for the shorter scales */
@@ -852,8 +873,7 @@ static void quantize_tones(int n)
   uint32_t taken[5] = { 0 }; /* MIDI notes, to NOTE_HIGHEST */
   for (int o = 0; o < count; o++) {
     voice_t *v = &voices[order[o]];
-    /* the pitch knob's bend (its smoothed value, 256 a step of 127 to the octave), Q16 semitones */
-    int32_t bend = (int32_t)(((int64_t)v->smooth[PARAM_PITCH] * 1585131) >> 16); /* * 12 * 256 / 127 */
+    int32_t bend = tone_octaves(v->smooth[PARAM_PITCH]) * 12; /* the pitch knob's, Q16 semitones */
     int fresh = v->morph_seen != morph_id;
     v->morph_seen = morph_id;
     for (int t = 0; t < 2; t++) {
@@ -1796,7 +1816,7 @@ static void show_scale(int on)
     message_ms = GLYPH_MESSAGE_MS;
     return;
   }
-  int key = scale_key;
+  int key = (scale_key + kind_root[scale_kind]) % 12; /* the root that sounds */
   message_glyph[0][0] = letter[key];
   message_glyph[0][1] = (flats >> key) & 1 ? 0x7c : 0;
   message_glyph[0][2] = 0;
