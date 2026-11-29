@@ -497,10 +497,10 @@ __attribute__((weak)) void audio_render_block(int16_t *out, int n)
   }
 }
 
-/* The codec swaps the output channels (setup register 0x26), so the jack's left is each frame's
- * second sample. Input isn't swapped: sync arrives first. */
-#define OUT_LEFT 1
-#define OUT_RIGHT 0
+/* Line out's left is each frame's first sample, as line in's is, register 0x26's swap and all:
+ * heard from a stock PO-33 in SY4, which played our pulses while they went second. */
+#define OUT_LEFT 0
+#define OUT_RIGHT 1
 #define SYNC_PULSE_SAMPLES (SAMPLE_RATE / 200) /* 5ms, as the Pocket Integrator sends */
 #define SYNC_PULSE_LEVEL 32767
 
