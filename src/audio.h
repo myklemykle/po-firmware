@@ -34,6 +34,33 @@ extern volatile uint32_t audio_codec_mailbox;
  * the time in samples (SAMPLE_RATE) since audio started. The program may define it. */
 void audio_sync_pulse(uint32_t at);
 
+/* Line in heard at line out, mixed with the program's sound, while something's in the jack. */
+enum {
+  AUDIO_THRU_OFF,    /* not at all: line in is sync only */
+  AUDIO_THRU_STEREO, /* both channels, each to its own */
+  AUDIO_THRU_RIGHT,  /* the right, sound beside sync on the left, to both */
+};
+void audio_set_thru(int how);
+
+/* Line out's left carries sync pulses instead of sound, and the right everything else; the left
+ * stays at full level whatever the volume. Talks to the codec: not from an interrupt. */
+void audio_set_sync_out(int on);
+
+/* Tone control for one output: bass and treble in 1.5dB steps, -7 (-10.5dB) to 8 (+12dB), and
+ * their corners, 0-3 for 50, 100, 200 or 250Hz and for 5, 7, 10 or 15kHz. Both gains 0 turns tone
+ * control off. Not from an interrupt. */
+enum { AUDIO_SPEAKER, AUDIO_LINE_OUT };
+void audio_set_tone(int output, int bass, int treble, int bass_corner, int treble_corner);
+
+/* The codec's automatic level control on line in's channels, while something's in the jack.
+ * Not from an interrupt. */
+enum { AUDIO_ALC_LEFT = 1, AUDIO_ALC_RIGHT = 2 };
+void audio_set_alc(int channels);
+
+/* A sync pulse on line out's left, starting with the next block rendered, which is where sounds
+ * started now begin too. Only while audio_set_sync_out is on. */
+void audio_send_sync_pulse(void);
+
 /* The program supplies one of these, called from PendSV: audio_render per sample, or
  * audio_render_block for a block of AUDIO_BLOCK samples at once, which saves per-sample overhead. */
 #define AUDIO_BLOCK 64 /* samples: 1.4ms */

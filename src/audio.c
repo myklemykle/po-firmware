@@ -46,10 +46,20 @@ static const uint8_t line_out_volume[16] = {
 };
 
 #define DEFAULT_VOLUME 8 /* step 9, counting from 0 */
+#define UNPLUGGED_VOLUME 4 /* step 5: unplugging line out comes back to it, as stock does */
 #define PLUG_DEBOUNCE_MS 50
 
 static int volume = DEFAULT_VOLUME;
 static int plugged;
+static int line_in_plugged;
+static volatile int sync_out;
+
+/* Tone control for each output, AUDIO_SPEAKER and AUDIO_LINE_OUT: gains in the codec's 1.5dB
+ * steps, and corners as its codes. Flat by default, which turns the codec's tone control off as
+ * the stock firmware leaves it. */
+static int8_t tone_bass[2], tone_treble[2];
+static uint8_t tone_bass_corner[2] = { 3, 3 }, tone_treble_corner[2]; /* 250Hz and 5kHz, as stock */
+static int alc_channels; /* AUDIO_ALC_LEFT | AUDIO_ALC_RIGHT */
 
 static void dma_keep_running(void);
 
@@ -235,11 +245,36 @@ static void codec_set(uint8_t reg, uint8_t value)
   }
 }
 
+/* Both channels at the volume, except that sending sync, B (the jack's left, which carries it)
+ * stays at 0dB so that the pulses reach what follows at any volume, as the stock firmware does. */
 static void codec_set_volume(void)
 {
   uint8_t value = plugged ? line_out_volume[volume] : speaker_volume[volume];
   codec_set(0x20, value);
-  codec_set(0x21, value);
+  codec_set(0x21, sync_out && plugged ? 0x00 : value);
+}
+
+/* The codec's bass and treble shelves for the output in use: register 0x1f has treble then bass,
+ * 0 for +12dB down to 15 for -10.5dB, 8 flat; 0x1e has the treble corner (5, 7, 10 or 15kHz) in
+ * bits 4-3, the bass corner (50, 100, 200 or 250Hz) in bits 2-1, and tone control on in bit 0. */
+static void codec_set_tone(void)
+{
+  int out = plugged ? AUDIO_LINE_OUT : AUDIO_SPEAKER;
+  int on = tone_bass[out] || tone_treble[out];
+  codec_set(0x1f, (uint8_t)((8 - tone_treble[out]) << 4 | (8 - tone_bass[out])));
+  codec_set(0x1e, (uint8_t)(tone_treble_corner[out] << 3 | tone_bass_corner[out] << 1 | on));
+}
+
+/* The ALC on line in, as the stock firmware sets it for each sync mode: its gain rides between
+ * -30dB and -3dB below full scale. Register 0x2a has B's enable in bit 7, A's in bit 6, and the
+ * attack (fastest, 0) below. Only with something in the jack. */
+static void codec_set_alc(void)
+{
+  int on = line_in_plugged ? alc_channels : 0;
+  if (on) {
+    codec_set(0x2c, 0x3c);
+  }
+  codec_set(0x2a, (uint8_t)((on & AUDIO_ALC_RIGHT ? 0x80 : 0) | (on & AUDIO_ALC_LEFT ? 0x40 : 0)));
 }
 
 /* TE's output settings, from the captured stock traffic. The stock firmware leaves line out
@@ -252,17 +287,37 @@ static void codec_set_output(void)
     codec_set(0x0f, 0xf2); /* muted */
     codec_set(0x04, 0xaf); /* headphone on, speaker off */
     codec_set(0x28, 0x3f); /* limiter off */
-    codec_set(0x1f, 0x80); /* treble 0dB, bass +12dB */
+    codec_set_tone();      /* stock writes treble 0dB, bass +12dB here, with tone control off */
     codec_set(0x0f, 0x02); /* unmuted */
   } else {
     codec_set(0x04, 0xff); /* headphone and speaker off */
     codec_set_volume();
     codec_set(0x27, 0x04); /* limiter thresholds 0dB */
     codec_set(0x0f, 0xf2); /* muted */
-    codec_set(0x1f, 0x8f); /* treble 0dB, bass -10.5dB */
-    codec_set(0x1e, 0x06); /* beep off, tone control off */
+    codec_set_tone();      /* stock: treble 0dB, bass -10.5dB, tone control off */
     codec_set(0x04, 0xfa); /* headphone off, speaker on */
     codec_set(0x0f, 0xc2); /* speaker unmuted */
+  }
+  codec_set_alc();
+}
+
+void audio_set_tone(int output, int bass, int treble, int bass_corner, int treble_corner)
+{
+  output = output ? AUDIO_LINE_OUT : AUDIO_SPEAKER;
+  tone_bass[output] = (int8_t)(bass < -7 ? -7 : (bass > 8 ? 8 : bass));
+  tone_treble[output] = (int8_t)(treble < -7 ? -7 : (treble > 8 ? 8 : treble));
+  tone_bass_corner[output] = (uint8_t)(bass_corner & 3);
+  tone_treble_corner[output] = (uint8_t)(treble_corner & 3);
+  if (output == (plugged ? AUDIO_LINE_OUT : AUDIO_SPEAKER)) {
+    codec_set_tone();
+  }
+}
+
+void audio_set_alc(int channels)
+{
+  if (channels != alc_channels) {
+    alc_channels = channels;
+    codec_set_alc();
   }
 }
 
@@ -297,7 +352,6 @@ static void poll_codec_mailbox(void)
 }
 
 static const pin_t line_in_sense = { PF, 1 }; /* also SWDIO */
-static int line_in_plugged;
 
 int audio_line_in_plugged(void)
 {
@@ -320,8 +374,9 @@ void audio_poll_plug(void)
     int sense = pin_read(line_in_sense);
     GPIO->P[PF].MODEL = model;
     __enable_irq();
-    if (sense == (int)audio_in_stats.sense) {
+    if (sense == (int)audio_in_stats.sense && sense != line_in_plugged) {
       line_in_plugged = sense; /* the same twice running */
+      codec_set_alc();
     }
     audio_in_stats.sense = sense;
     audio_in_stats.pf_model = model;
@@ -332,6 +387,9 @@ void audio_poll_plug(void)
     if (++ms >= PLUG_DEBOUNCE_MS) {
       plugged = !plugged;
       ms = 0;
+      if (!plugged) {
+        volume = UNPLUGGED_VOLUME; /* so whatever goes in next doesn't start at line out's level */
+      }
       codec_set_output();
     }
   } else {
@@ -394,12 +452,43 @@ __attribute__((weak)) void audio_sync_pulse(uint32_t at)
   (void)at;
 }
 
-/* A block of line in: sync on the left, audio (unused yet) on the right. */
+/* Line in on its way to line out: blocks as they arrive, which PendSV takes a couple behind. Both
+ * DMA channels run off the one I2S clock, so the gap between them holds. */
+#define THRU_BLOCKS 4
+static int16_t thru[THRU_BLOCKS][BLOCK * 2];
+static volatile uint32_t thru_written; /* blocks, since boot */
+static volatile int thru_how, sync_pulse_wanted;
+
+void audio_set_thru(int how)
+{
+  thru_how = how;
+}
+
+void audio_set_sync_out(int on)
+{
+  if (on != sync_out) {
+    sync_out = on;
+    codec_set_volume();
+  }
+}
+
+void audio_send_sync_pulse(void)
+{
+  sync_pulse_wanted = 1;
+}
+
+/* A block of line in: sync on the left, audio on the right (or stereo audio, in SY0 and SY1). */
 static void line_in(const int16_t *frames)
 {
   static uint32_t now, last, windowed;
   static int armed;
   static int16_t lo[2], hi[2];
+
+  int16_t *keep = thru[thru_written % THRU_BLOCKS];
+  for (int i = 0; i < BLOCK * 2; i++) {
+    keep[i] = frames[i];
+  }
+  thru_written++;
 
   for (int i = 0; i < BLOCK; i++, now++) {
     for (int c = 0; c < 2; c++) {
@@ -469,6 +558,54 @@ __attribute__((weak)) void audio_render_block(int16_t *out, int n)
   }
 }
 
+/* Line out's left is each frame's first sample, as line in's is, register 0x26's swap and all:
+ * heard from a stock PO-33 in SY4, which played our pulses while they went second. */
+#define OUT_LEFT 0
+#define OUT_RIGHT 1
+#define SYNC_PULSE_SAMPLES (SAMPLE_RATE / 200) /* 5ms, as the Pocket Integrator sends */
+#define SYNC_PULSE_LEVEL 32767
+
+static int16_t clip16(int32_t x)
+{
+  return (int16_t)(x > 32767 ? 32767 : (x < -32768 ? -32768 : x));
+}
+
+/* The program's sound on both sides of line out, or just the right beside sync pulses on the
+ * left; and line in with it, as audio_set_thru says. */
+static void mix_out(volatile int16_t *into, const int16_t *mono)
+{
+  static uint32_t thru_read;
+  static int pulse_left;
+  const int16_t *in = 0;
+
+  if (thru_how != AUDIO_THRU_OFF && line_in_plugged) {
+    uint32_t ahead = thru_written - thru_read;
+    if (ahead < 1 || ahead > THRU_BLOCKS - 1) {
+      thru_read = thru_written - 2; /* started, or slipped: back to two behind */
+    }
+    in = thru[thru_read++ % THRU_BLOCKS];
+  }
+  if (sync_pulse_wanted) {
+    sync_pulse_wanted = 0;
+    pulse_left = sync_out ? SYNC_PULSE_SAMPLES : 0;
+  }
+  for (int i = 0; i < BLOCK; i++) {
+    int32_t left = mono[i], right = mono[i];
+    if (in) {
+      int32_t in_right = in[2 * i + 1];
+      left += thru_how == AUDIO_THRU_STEREO ? in[2 * i] : in_right;
+      right += in_right;
+    }
+    if (sync_out) {
+      right = thru_how == AUDIO_THRU_STEREO && in ? (left + right) / 2 : right;
+      left = pulse_left > 0 ? SYNC_PULSE_LEVEL : 0;
+      pulse_left -= pulse_left > 0;
+    }
+    into[2 * i + OUT_LEFT] = clip16(left);
+    into[2 * i + OUT_RIGHT] = clip16(right);
+  }
+}
+
 void PendSV_Handler(void)
 {
   volatile int16_t *into = render_into;
@@ -477,10 +614,7 @@ void PendSV_Handler(void)
     uint32_t start = DWT->CYCCNT, wait = start - render_wanted_at;
     static int16_t mono[BLOCK]; /* static: off the stack, and PendSV never interrupts itself */
     audio_render_block(mono, BLOCK);
-    for (int i = 0; i < BLOCK; i++) { /* the same sample goes to both channels */
-      into[2 * i] = mono[i];
-      into[2 * i + 1] = mono[i];
-    }
+    mix_out(into, mono);
     render_into = 0;
     uint32_t took = DWT->CYCCNT - start;
     audio_timing.render_cycles += took;
@@ -507,6 +641,11 @@ static void dma_run(void)
   render_into = 0;
   DMA->IFC = (1U << DMA_OUT) | (1U << DMA_IN);
   NVIC_ClearPendingIRQ(DMA_IRQn);
+  /* The USART afresh, as at boot: deep sleep stops its clock mid-stream, and woken it carried on
+   * with right channels first about half the time, which put line in's sides the wrong way round. */
+  USART1->CMD = USART_CMD_RXDIS | USART_CMD_TXDIS | USART_CMD_MASTERDIS | USART_CMD_CLEARRX
+                | USART_CMD_CLEARTX;
+  USART1->CMD = USART_CMD_MASTEREN | USART_CMD_TXEN | USART_CMD_RXEN;
   DMA->CHENS = 1U << DMA_OUT;
   /* The USART holds two frames and says whether the first is a right one: drop rights until a
    * left is first, and stop it moving on by starting the DMA before the next read. */
@@ -519,7 +658,7 @@ static void dma_run(void)
     if (!(status & USART_STATUS_RXDATAVRIGHT)) {
       break;
     }
-    (void)USART1->RXDOUBLE;
+    (void)USART1->RXDATAX; /* one frame: RXDOUBLE would take both, and leave the order as it was */
   }
   DMA->CHENS = 1U << DMA_IN;
   __enable_irq();

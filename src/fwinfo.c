@@ -16,6 +16,7 @@ static const fwinfo_t fwinfo = {
   .image_bytes = (uint32_t)__image_end,
   .data_top_bytes = DATA_TOP_KB * 1024,
   .clock_addr = (uint32_t)&fw_clock,
+  .tone_addr = (uint32_t)&fw_tone,
 #if defined(FW_KIT) && KIT_AREA_BYTES
   .kit_addr = KIT_AREA,
   .kit_bytes = KIT_AREA_BYTES,
