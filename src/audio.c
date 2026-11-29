@@ -46,6 +46,7 @@ static const uint8_t line_out_volume[16] = {
 };
 
 #define DEFAULT_VOLUME 8 /* step 9, counting from 0 */
+#define UNPLUGGED_VOLUME 4 /* step 5: unplugging line out comes back to it, as stock does */
 #define PLUG_DEBOUNCE_MS 50
 
 static int volume = DEFAULT_VOLUME;
@@ -386,6 +387,9 @@ void audio_poll_plug(void)
     if (++ms >= PLUG_DEBOUNCE_MS) {
       plugged = !plugged;
       ms = 0;
+      if (!plugged) {
+        volume = UNPLUGGED_VOLUME; /* so whatever goes in next doesn't start at line out's level */
+      }
       codec_set_output();
     }
   } else {
