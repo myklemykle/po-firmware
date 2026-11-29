@@ -180,6 +180,9 @@ static uint32_t low_steps[SOUNDS], high_steps[SOUNDS];
 enum { SETTING_BPM, SETTING_SWING, SETTING_PATTERN, SETTING_CHAIN_LENGTH, SETTING_CHAIN };
 #define SETTING_KIT_ID 20 /* the kit the trims were made on */
 #define SETTING_MIX 21 /* A against B, as int16: below 0 turns B down, above 0 turns A down */
+#define SETTING_TONE_GAINS 22   /* the codec's tone control: fw_tone_t's gains, a nibble each */
+#define SETTING_TONE_CORNERS 23 /* and its corners, two bits each, against stock's */
+#define SETTING_TONE_END 24
 #define SETTING_OLD_CHAIN_END 67
 #define SETTING_INSTRUMENT 67
 #define SETTING_TRIM 68
@@ -1565,12 +1568,15 @@ static void set_sync_mode(int mode)
   static const uint8_t thru[6] = {
     AUDIO_THRU_STEREO, AUDIO_THRU_STEREO, AUDIO_THRU_OFF, AUDIO_THRU_OFF, AUDIO_THRU_RIGHT, AUDIO_THRU_RIGHT,
   };
+  /* the codec's level control on line in, as stock: on the sound, not on sync */
+  static const uint8_t alc[6] = {
+    AUDIO_ALC_LEFT | AUDIO_ALC_RIGHT, AUDIO_ALC_LEFT | AUDIO_ALC_RIGHT, 0, 0, AUDIO_ALC_RIGHT, AUDIO_ALC_RIGHT,
+  };
   NVIC_DisableIRQ(RTC_IRQn);
   int was_following = FOLLOWING;
   sync_mode = mode;
   sync_timer_armed = 0;
   audio_set_thru(thru[mode]);
-  audio_set_sync_out(SENDING);
   if (!FOLLOWING) {
     set_bpm(bpm);
     if (playing && was_following) {
@@ -1581,6 +1587,8 @@ static void set_sync_mode(int mode)
     }
   }
   NVIC_EnableIRQ(RTC_IRQn);
+  audio_set_sync_out(SENDING); /* the codec, over I2C: not with the step clock held */
+  audio_set_alc(alc[mode]);
 }
 
 /* Start or stop one side. Returns 1 if that stopped everything. */
@@ -2659,6 +2667,54 @@ static void regions_store(void)
   store.settings[SETTING_KIT_ID] = TRIM_WHOLE_ID;
 }
 
+/* The codec's tone control: fw_tone holds it, and a Pocket Integrator can change it there. Saved
+ * as a nibble a gain, which 0 leaves flat, and two bits a corner, which 0 leaves at stock's 250Hz
+ * for bass and 5kHz for treble. */
+fw_tone_t fw_tone = { 0, 0, 0x00030003UL };
+
+static uint16_t tone_gains_setting(void)
+{
+  uint16_t v = 0;
+  for (int i = 0; i < 4; i++) {
+    v |= (uint16_t)(((fw_tone.gains >> (8 * i)) & 0xf) << (4 * i));
+  }
+  return v;
+}
+
+static uint16_t tone_corners_setting(void)
+{
+  uint16_t v = 0;
+  for (int i = 0; i < 4; i++) {
+    v |= (uint16_t)((((fw_tone.corners >> (8 * i)) ^ (i & 1 ? 0 : 3)) & 3) << (2 * i));
+  }
+  return v;
+}
+
+static void tone_apply(void)
+{
+  int8_t g[4];
+  uint8_t c[4];
+  for (int i = 0; i < 4; i++) {
+    g[i] = (int8_t)(fw_tone.gains >> (8 * i));
+    c[i] = (uint8_t)(fw_tone.corners >> (8 * i)) & 3;
+  }
+  audio_set_tone(AUDIO_SPEAKER, g[0], g[1], c[0], c[1]);
+  audio_set_tone(AUDIO_LINE_OUT, g[2], g[3], c[2], c[3]);
+}
+
+static void tone_load(uint16_t gains, uint16_t corners)
+{
+  uint32_t g = 0, c = 0;
+  for (int i = 0; i < 4; i++) {
+    int n = (gains >> (4 * i)) & 0xf;
+    g |= (uint32_t)(uint8_t)(int8_t)(n > 8 ? n - 16 : n) << (8 * i);
+    c |= (uint32_t)(((corners >> (2 * i)) ^ (i & 1 ? 0 : 3)) & 3) << (8 * i);
+  }
+  fw_tone.gains = g;
+  fw_tone.corners = c;
+  tone_apply();
+}
+
 /* Saving stalls the CPU, so let tones finish and turn off the LEDs, whose scan would freeze. */
 static void save_changes(void)
 {
@@ -2676,7 +2732,9 @@ static void save_changes(void)
       store.settings[chain_setting[inst] + i] = (i < d->chain_length) ? d->chain[i] : 0;
     }
   }
-  for (int i = SETTING_MIX + 1; i < SETTING_OLD_CHAIN_END; i++) {
+  store.settings[SETTING_TONE_GAINS] = tone_gains_setting();
+  store.settings[SETTING_TONE_CORNERS] = tone_corners_setting();
+  for (int i = SETTING_TONE_END; i < SETTING_OLD_CHAIN_END; i++) {
     store.settings[i] = 0; /* the old, longer chain's tail */
   }
   if (!patstore_changed(&store) && !automation_changed()) {
@@ -2876,6 +2934,7 @@ int main(void)
   }
   audio_init();
   audio_set_thru(AUDIO_THRU_STEREO); /* SY0's */
+  audio_set_alc(AUDIO_ALC_LEFT | AUDIO_ALC_RIGHT);
 #ifdef CELP_BENCH
   celp_benchmark();
 #endif
@@ -2917,6 +2976,7 @@ int main(void)
   instrument = store.settings[SETTING_INSTRUMENT] == INSTRUMENT_DRUMS ? INSTRUMENT_DRUMS : INSTRUMENT_TONES;
   int16_t balance = (int16_t)store.settings[SETTING_MIX];
   set_mix(balance > 127 ? 127 : (balance < -127 ? -127 : balance));
+  tone_load(store.settings[SETTING_TONE_GAINS], store.settings[SETTING_TONE_CORNERS]);
   kit_load();
   regions_load();
   bases_load();
@@ -3257,6 +3317,11 @@ int main(void)
         sides[inst].chain_length = (uint8_t)test_length[inst];
       }
       futel_mailbox = 0x2DUL << 24; /* done */
+    }
+    if (fw_tone.request == FWTONE_SET) {
+      tone_apply();
+      fw_tone.request = FWTONE_DONE;
+      save_wanted = 1;
     }
     if (save_wanted && !playing && all_silent() && !talk.active) { /* saving stalls audio */
       save_wanted = 0;

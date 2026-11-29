@@ -42,8 +42,20 @@ enum {
 };
 void audio_set_thru(int how);
 
-/* Line out's left carries sync pulses instead of sound, and the right everything else. */
+/* Line out's left carries sync pulses instead of sound, and the right everything else; the left
+ * stays at full level whatever the volume. Talks to the codec: not from an interrupt. */
 void audio_set_sync_out(int on);
+
+/* Tone control for one output: bass and treble in 1.5dB steps, -7 (-10.5dB) to 8 (+12dB), and
+ * their corners, 0-3 for 50, 100, 200 or 250Hz and for 5, 7, 10 or 15kHz. Both gains 0 turns tone
+ * control off. Not from an interrupt. */
+enum { AUDIO_SPEAKER, AUDIO_LINE_OUT };
+void audio_set_tone(int output, int bass, int treble, int bass_corner, int treble_corner);
+
+/* The codec's automatic level control on line in's channels, while something's in the jack.
+ * Not from an interrupt. */
+enum { AUDIO_ALC_LEFT = 1, AUDIO_ALC_RIGHT = 2 };
+void audio_set_alc(int channels);
 
 /* A sync pulse on line out's left, starting with the next block rendered, which is where sounds
  * started now begin too. Only while audio_set_sync_out is on. */
