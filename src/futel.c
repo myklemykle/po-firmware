@@ -40,6 +40,10 @@
  *                        each keeping the other's last choice, until FX + 16; pentatonic is on
  *                        the key's fourth and blues on its fifth, so 13-15 walk I, IV and V. The
  *                        screen shows the root, then maj, pen or bls, or oFF.
+ *                        With B stopped, an effect on B stays, until FX + 16, and plays the
+ *                        selected sound again under it for as long as the number's held: the
+ *                        talkboxes, 5-12, play like a keyboard. While B plays, its track has
+ *                        the say, and the effect comes back when it stops
  *                        Erasing and copying take the track along
  *   sound + write        the talking clock: announce the time as the Audichron did, starting
  *                        at once, with the pauses between words stretched so the beep lands
@@ -434,6 +438,11 @@ static struct {
  * A, 14 whispers (pink noise for the voice) and 15 holds the vocal tract for 320ms at a time. */
 static volatile int live_fx; /* 0, or the effect FX + a number is playing, 1-16 */
 static int live_fx_key = -1;
+/* B's effect while it's stopped: FX + a number sets it, until FX + 16, and plays the selected
+ * sound again under it, for as long as the number's held (fx_note_key). While B plays, its track
+ * has the say, and this comes back when it stops. */
+static volatile int b_fx_set;
+static int fx_note_key = -1, fx_note_sound;
 
 static int fx_get(int inst, int pattern, int at)
 {
@@ -454,7 +463,10 @@ static int fx_now(int inst)
   if (live && inst == instrument) {
     return live == FX_OFF ? 0 : live;
   }
-  return sides[inst].playing ? fx_get(inst, sides[inst].pattern, step) : 0;
+  if (sides[inst].playing) {
+    return fx_get(inst, sides[inst].pattern, step);
+  }
+  return inst == INSTRUMENT_DRUMS ? b_fx_set : 0;
 }
 
 /* Where playback is, in animation points and 1/256ths towards the next. Swing stretches steps,
@@ -2106,6 +2118,15 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
       show_scale(key + 1 < FX_OFF, 0);
     } else {
       show_message(key + 1);
+      if (!sides[INSTRUMENT_DRUMS].playing) {
+        b_fx_set = key + 1 < FX_OFF ? key + 1 : 0;
+        if (fx_note_key >= 0) {
+          release_voice(fx_note_sound);
+        }
+        fx_note_key = key;
+        fx_note_sound = sound;
+        start_voice(sound, 1);
+      }
     }
     return;
   }
@@ -3120,7 +3141,12 @@ int main(void)
           live_fx = 0;
           live_fx_key = -1;
         }
-        release_voice(i);
+        if (i == fx_note_key) { /* the note FX + this replayed */
+          release_voice(fx_note_sound);
+          fx_note_key = -1;
+        } else if (fx_note_key < 0 || i != fx_note_sound) { /* not that note, now a later key's */
+          release_voice(i);
+        }
         record_live_release(i);
         for (int a = 0; a < AUTO_PARAMS; a++) {
           live_on[INSTRUMENT_DRUMS][i][a] = 0;
