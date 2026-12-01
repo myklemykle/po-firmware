@@ -28,6 +28,10 @@ int automation_save(void); /* 0 on success; stalls the CPU a few hundred ms, so 
 #define AUTO_UNSET (-128) /* a point never recorded */
 int automation_value(int pattern, int sound, int kind, int point, int fraction, int base);
 
+/* n points from point on, as recorded (AUTO_UNSET where not), with one look for the lane: for
+ * the kinds after AUTO_KINDS, which are slow to find. */
+void automation_points(int pattern, int sound, int kind, int point, int8_t *out, int n);
+
 /* Record a point. Returns 0, or -1 if every lane is taken. */
 int automation_write(int pattern, int sound, int kind, int point, int value);
 

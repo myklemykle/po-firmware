@@ -16,6 +16,15 @@
  *                        chain. While playing, it takes over at the end of the bar. Picking one
  *                        pattern is a chain of one.
  *   solo + write         erase the current pattern, on the current instrument
+ *   solo, on B           the resume modes, a press each: off, drift (ALT lit on the PO-24, the
+ *                        bubble on the PO-33) and snippet (the diamond, or the ?). In either, a
+ *                        sound played goes on from where it last stopped, rather than from its
+ *                        start, until it reaches its end; the next goes from the start again.
+ *                        Recorded live, a note keeps how long it was held and plays as it was
+ *                        recorded, whatever the mode then. A drift note plays on from wherever
+ *                        its sound has got to, so the pattern wanders through the sound; starting
+ *                        B playing sends every sound back to its start. A snippet keeps where it
+ *                        started too, and plays just that, whatever plays before it
  *   pattern + write + number
  *                        copy the current pattern there, on the current instrument
  *   sound + number       select a sound
@@ -302,6 +311,29 @@ static voice_t voices[VOICES];
 /* Each B sound's own value for each parameter, set with the knobs while stopped. Recorded moves
  * add to it. */
 static volatile int8_t base_value[SOUNDS][AUTO_PARAMS];
+
+/* B's resume modes, which solo steps through: in drift and snippet, a note played goes on from
+ * where that sound last stopped, rather than from its start. Where each sound got to, as a piece
+ * of the timeline, or -1 for its start: kept by the audio as B's voices play, back to -1 at the
+ * region's end, and for every sound as B starts playing.
+ * Recorded live, both keep the note's length plus B_RESUME (so above 0) in the first of its step's
+ * points in B's length lane. A drift note leaves the next two unset, and plays on from wherever
+ * its sound has got to then, so the pattern wanders through the sound. A snippet keeps where it
+ * started there, in pieces from the region's start, 7 bits each (high first), and plays that. */
+#define RESUME_OFF 0
+#define RESUME_DRIFT 1
+#define RESUME_SNIPPET 2
+static int resume_mode;
+static volatile int16_t resume_at[SOUNDS] = { -1, -1, -1, -1, -1, -1, -1, -1,
+                                              -1, -1, -1, -1, -1, -1, -1, -1 };
+#define B_RESUME 127 /* added to a resume note's length (-126 to 0), so it's above 0 */
+
+static void resume_reset(void)
+{
+  for (int s = 0; s < SOUNDS; s++) {
+    resume_at[s] = -1;
+  }
+}
 
 static int trim_mode; /* the knobs are trimming, for the tape deck */
 static int tape_ms; /* knob moves were recorded this recently */
@@ -768,7 +800,13 @@ static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps,
         left = 0;
         amp = 0;
         v->held = 0;
+        if (!v->plain) {
+          resume_at[v->sound] = -1;
+        }
         break;
+      }
+      if (left > 0 && !v->plain) {
+        resume_at[v->sound] = (int16_t)piece;
       }
       int32_t next = (v->piece_pos + speed) >> 16;
       if (next < v->piece_lo || next >= v->piece_hi) {
@@ -779,6 +817,9 @@ static void render_celp(voice_t *v, int32_t *bus, const int32_t *ext, int steps,
       uint32_t speed_abs = (uint32_t)(speed < 0 ? -speed : speed);
       if (((uint64_t)pieces_left * CELP_SUB << 16) <= (uint64_t)(fade_steps + CELP_SUB) * speed_abs) {
         left = 0;
+        if (!v->plain) {
+          resume_at[v->sound] = -1; /* at the end: the next resume starts over */
+        }
       }
       v->next_piece = speed >= 0 ? next : -1;
       uint32_t t = DWT->CYCCNT;
@@ -1231,8 +1272,29 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
     v->pick[0] = v->pick[1] = -1; /* and taking its notes at once */
   }
   animate_voice(v, 1);
+  /* B from the sequencer: its recorded length, above 0 for a snippet, and where that starts */
+  int8_t b_points[3] = { AUTO_UNSET, AUTO_UNSET, AUTO_UNSET };
+  if (inst == INSTRUMENT_DRUMS && !held && !plain) {
+    automation_points(sides[inst].pattern, s, AUTO_KIND_B_LENGTH, step * AUTO_POINTS_PER_STEP, b_points, 3);
+  }
+  int b_length = b_points[0] == AUTO_UNSET ? 0 : b_points[0];
   if (v->instrument == INSTRUMENT_DRUMS) { /* backwards, it starts from the end */
-    v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
+    int32_t at = -1;
+    if (b_length > 0) { /* a snippet from where it was recorded, or a drift note on from here */
+      b_length -= B_RESUME;
+      at = b_points[1] == AUTO_UNSET || b_points[2] == AUTO_UNSET ? resume_at[s]
+                                                                  : v->piece_lo + (b_points[1] << 7) + b_points[2];
+    } else if (held && !plain && resume_mode != RESUME_OFF) {
+      at = resume_at[s];
+    }
+    if (at >= v->piece_lo && at < v->piece_hi) {
+      v->piece_pos = at << 16;
+    } else {
+      v->piece_pos = (v->speed < 0 ? v->piece_hi - 1 : v->piece_lo) << 16;
+      if (!plain) {
+        resume_at[s] = -1;
+      }
+    }
     if (v->speed >= 0) { /* (backwards, the first piece is quiet while the next is made) */
       celp_voice_t *c = &v->celp; /* and its first filter, which celp_advance then finds ready */
       c->frames = kit_frame;
@@ -1249,8 +1311,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   if (held || plain) {
     v->samples_left = HELD_FOREVER;
   } else if (inst == INSTRUMENT_DRUMS) { /* its region, or as long as it was held live recording */
-    int value = automation_value(sides[inst].pattern, s, AUTO_KIND_B_LENGTH, step * AUTO_POINTS_PER_STEP, 0, 0);
-    v->samples_left = value < 0 ? length_samples(value, inst, s) : HELD_FOREVER;
+    v->samples_left = b_length < 0 ? length_samples(b_length, inst, s) : HELD_FOREVER;
   } else {
     int fraction;
     int point = position(&fraction);
@@ -1272,9 +1333,9 @@ static int start_voice_on(int inst, int s, int held)
 }
 
 /* A finger plays the current instrument. */
-static void start_voice(int s, int held)
+static int start_voice(int s, int held)
 {
-  start_voice_on(instrument, s, held);
+  return start_voice_on(instrument, s, held);
 }
 
 static void trigger(int s)
@@ -1443,6 +1504,9 @@ static void advance_step(void)
         d->waiting = 0;
         d->playing = 1;
         d->chain_position = 0;
+        if (inst == INSTRUMENT_DRUMS) {
+          resume_reset(); /* so a drifting pattern starts the same each time */
+        }
       } else if (d->playing) {
         d->chain_position = next_chain_position(d);
       }
@@ -1521,6 +1585,9 @@ static void start(int which)
   }
   step = 0;
   skip_next_step[0] = skip_next_step[1] = 0;
+  if (sides[INSTRUMENT_DRUMS].playing) {
+    resume_reset(); /* so a drifting pattern starts the same each time */
+  }
   if (FOLLOWING) {
     /* Step 0 waits for the first pulse. */
     sync_waiting = 1;
@@ -1920,6 +1987,7 @@ static struct {
   uint32_t pressed_at;
 } live_note[SOUNDS];
 static uint16_t live_held;
+static uint16_t live_resume; /* B: those held in resume mode */
 
 /* Add a sound to the step nearest now, in time, so that this stays right with swing. A tap
  * rounded forward has already played, so the cursor skips it when it gets there. A tap between
@@ -1948,6 +2016,7 @@ static void record_live(int key)
   live_note[key].step = target_step;
   live_note[key].pressed_at = sample_clock;
   live_held |= bit;
+  live_resume = resume_mode != RESUME_OFF && instrument == INSTRUMENT_DRUMS ? live_resume | bit : live_resume & (uint16_t)~bit;
   __enable_irq();
 }
 
@@ -1959,12 +2028,17 @@ static void record_live_release(int key)
   }
   live_held &= (uint16_t)~(1U << key);
   int value = length_value(sample_clock - live_note[key].pressed_at, instrument, key);
-  int kind = KIND(PARAM_LENGTH, instrument);
+  int kind = KIND(PARAM_LENGTH, instrument), stored = value;
   if (instrument == INSTRUMENT_DRUMS) { /* B: 0 and over are the whole region, whatever the speed */
     kind = AUTO_KIND_B_LENGTH;
     value = value < 0 ? value : 0;
+    stored = value;
+    if (live_resume & (1U << key)) { /* a resume note: kept above 0 */
+      value = value < -B_RESUME + 1 ? -B_RESUME + 1 : value;
+      stored = value + B_RESUME;
+    }
   }
-  if (automation_write(live_note[key].pattern, key, kind, live_note[key].step * AUTO_POINTS_PER_STEP, value)) {
+  if (automation_write(live_note[key].pattern, key, kind, live_note[key].step * AUTO_POINTS_PER_STEP, stored)) {
     show_message(962);
   } else {
     show_message(length_percent(value, instrument, key));
@@ -2046,7 +2120,23 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   if (playing && (held & KEY_WRITE)) {
     record_live(key);
     sound = key;
-    start_voice(key, 1);
+    int use = start_voice(key, 1);
+    if (live_resume & (1U << key)) { /* where a snippet starts, or unset for drift; the release finishes it */
+      int hi = AUTO_UNSET, lo = AUTO_UNSET;
+      if (resume_mode == RESUME_SNIPPET) {
+        int32_t from = 0;
+        if (use >= 0) {
+          __disable_irq();
+          from = (voices[use].piece_pos >> 16) - voices[use].piece_lo;
+          __enable_irq();
+        }
+        hi = (int)(from >> 7) & 127;
+        lo = (int)from & 127;
+      }
+      int point = live_note[key].step * AUTO_POINTS_PER_STEP;
+      automation_write(live_note[key].pattern, key, AUTO_KIND_B_LENGTH, point + 1, hi);
+      automation_write(live_note[key].pattern, key, AUTO_KIND_B_LENGTH, point + 2, lo);
+    }
     *write_used = 1;
   } else if (held & KEY_BPM) {
     audio_set_volume(key);
@@ -2227,6 +2317,8 @@ static void draw_frame(void)
   lcd_cell(CELL_BK, 1);
   lcd_cell(CELL_PL, playing);
   lcd_cell(CELL_RC, write_mode || write_held);
+  lcd_cell(CELL_AL, resume_mode == RESUME_DRIFT && instrument == INSTRUMENT_DRUMS);
+  lcd_cell(CELL_DM, resume_mode == RESUME_SNIPPET && instrument == INSTRUMENT_DRUMS);
   lcd_cell(CELL_DK, saving);
   lcd_cell(CELL_TP, trim_mode || tape_ms > 0);
   lcd_cell(CELL_HH, bpm < 100);
@@ -2289,6 +2381,8 @@ static void draw_frame(void)
   lcd_cell(CELL_O, 1); /* the disco ball */
   lcd_cell(CELL_PLAY, playing);
   lcd_cell(CELL_WRITE, write_mode || write_held);
+  lcd_cell(CELL_BUBBLE, resume_mode == RESUME_DRIFT && instrument == INSTRUMENT_DRUMS); /* no ALT here */
+  lcd_cell(CELL_QUESTION, resume_mode == RESUME_SNIPPET && instrument == INSTRUMENT_DRUMS);
   lcd_cell(CELL_ARROW, saving);
   lcd_cell(CELL_HIPHOP, bpm < 100);
   lcd_cell(CELL_DISCO, bpm >= 100 && bpm < 130);
@@ -3086,6 +3180,17 @@ int main(void)
     if ((pressed & (KEY_SOLO | KEY_WRITE)) && (keys & KEY_SOLO) && (keys & KEY_WRITE)) {
       erase_pattern(cur.pattern);
       write_used = 1;
+    }
+    /* Solo alone, on B, steps through the resume modes when let go. */
+    static int solo_used;
+    if (pressed & KEY_SOLO) {
+      solo_used = 0;
+    }
+    if ((keys & KEY_SOLO) && (keys & ~KEY_SOLO)) {
+      solo_used = 1;
+    }
+    if ((released & KEY_SOLO) && !solo_used && instrument == INSTRUMENT_DRUMS) {
+      resume_mode = (resume_mode + 1) % 3;
     }
     /* Sound + pattern with the left knob mixes A against B, once the knob is really turned:
      * left of center turns B down, right of it turns A down. The LCD shows the turned-down
