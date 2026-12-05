@@ -125,6 +125,15 @@ Flash, 256KB, as futel lays it out (sizes from the Makefile; other apps may diff
 
 RAM is 32KB at 0x20000000. Flash pages are **2KB**, rated for about 20,000 erases each.
 
+**Reserve RAM for the stack.** It grows down from the top of RAM into whatever `.bss` leaves,
+and nothing stops it: no MPU guard, no fault. futel once had 536 bytes left over while its
+deepest use was 1248, and the stack quietly overwrote the end of `.bss` (the knob automation's
+index), which surfaced weeks later as lost and duplicated recordings. The linker script now fails
+any build that leaves less than `__stack_size` (2KB). `startup.c` paints the free stack with a
+mark, so `tools/stackcheck.py` can read the deepest use over SWD with the PO stopped; measure
+after exercising everything, with an `EXTRA_CFLAGS=-DSTACK_PROBE` build if the stack has no room
+to show its real depth.
+
 The **firmware info block** at 0x100 is worth copying into any firmware you write: a fixed,
 versioned record (magic "POFW", layout number, app name, model, git version, build time, image
 size, saved-data size, and addresses of RAM mailboxes) that any tool can read over SWD without
