@@ -91,6 +91,8 @@
  *   knobs, holding write while playing
  *                        same, for every sound that's sounding; once turned, a knob keeps
  *                        recording where it rests until write is let go
+ *   numbers + knobs, stopped, on A
+ *                        clear those sounds' recorded moves for that knob in this pattern
  *   numbers + knobs, on B
  *                        while playing, change those sounds' speed and formants as they play, for
  *                        as long as the keys are held; with write held too, it records. While
@@ -3329,9 +3331,11 @@ int main(void)
     }
 
     /* On B, holding sample keys, the knobs play onto those sounds once really turned, and record
-     * too with write held while playing. */
+     * too with write held while playing. Stopped, on either side, a turn clears those sounds'
+     * recorded moves for that knob in this pattern (and on B sets their own value). */
     uint32_t numbers = keys & 0xffffU;
-    int tweaking = instrument == INSTRUMENT_DRUMS && numbers && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX));
+    int tweaking = (instrument == INSTRUMENT_DRUMS || !playing) && numbers
+                   && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX));
     int tweak_records = tweaking && playing && (keys & KEY_WRITE);
     static int tweak_start[AUTO_PARAMS], tweak_live[AUTO_PARAMS];
     static uint16_t tweak_cleared[AUTO_PARAMS]; /* sounds whose lane this hold has cleared */
@@ -3363,10 +3367,10 @@ int main(void)
             } else {
               if (!(tweak_cleared[k] & (1U << n))) {
                 tweak_cleared[k] |= (uint16_t)(1U << n); /* once per hold, as its turn begins */
-                automation_clear_lane(cur.pattern, n, KIND(k, INSTRUMENT_DRUMS));
+                automation_clear_lane(cur.pattern, n, KIND(k, instrument));
                 bases_changed = 1;
               }
-              if (base_value[n][k] != deviation) {
+              if (instrument == INSTRUMENT_DRUMS && base_value[n][k] != deviation) {
                 base_value[n][k] = (int8_t)deviation;
                 bases_changed = 1;
               }
@@ -3374,6 +3378,8 @@ int main(void)
           }
           if (tweak_records) {
             record_knob(k, value, (uint16_t)numbers, 0, 1, &write_used);
+          } else if (instrument == INSTRUMENT_TONES) {
+            show_message(0); /* cleared: A's sounds have no value of their own */
           } else {
             show_message(deviation < 0 ? -deviation : deviation);
           }

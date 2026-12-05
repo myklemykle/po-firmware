@@ -151,8 +151,31 @@ int automation_changed(void)
   return dirty;
 }
 
+/* On A a point never recorded reads as 0, so a lane of nothing else is the same as none: free it
+ * rather than save it. (B's sounds have their own values, which a recorded 0 overrides.) */
+static void free_empty_lanes(void)
+{
+  for (int lane = 0; lane < MAX_LANES; lane++) {
+    uint16_t key = image.keys[lane];
+    int kind = key & 0xf;
+    if (key == LANE_FREE || kind_instrument(kind) != 0) {
+      continue;
+    }
+    int empty = 1;
+    for (int i = 0; empty && i < AUTO_POINTS; i++) {
+      empty = image.points[lane][i] == 0 || image.points[lane][i] == AUTO_UNSET;
+    }
+    if (empty) {
+      __disable_irq();
+      forget_lane(key >> 8 & 0xf, key >> 4 & 0xf, kind, lane);
+      __enable_irq();
+    }
+  }
+}
+
 int automation_save(void)
 {
+  free_empty_lanes();
 #ifdef STACK_PROBE
   dirty = 0;
   return 0;
