@@ -43,9 +43,9 @@ static void show_frame(int frame)
   for (int i = 0; i < 16; i++) {
     led_level[i] = LED_OFF;
   }
-  led_level[frame % 16] = LED_MED;
+  led_level[frame % 16] = LED_MID;
   if (frame >= 16) {
-    led_level[15] = LED_MED;
+    led_level[15] = LED_MID;
   }
 }
 

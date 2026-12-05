@@ -2196,30 +2196,30 @@ static void update_leds(uint32_t held)
 
   if (held & KEY_BPM) {
     for (int i = 0; i <= audio_volume(); i++) {
-      levels[i] = LED_LOW;
+      levels[i] = LED_DIM;
     }
   } else if (held & KEY_PATTERN) {
     for (int i = 0; i < cur.chain_length; i++) {
-      levels[cur.chain[i]] = LED_LOW;
+      levels[cur.chain[i]] = LED_DIM;
     }
-    levels[cur.pattern] = LED_MED;
+    levels[cur.pattern] = LED_MID;
   } else if (held & KEY_SOUND) {
-    levels[sound] = LED_LOW;
+    levels[sound] = LED_DIM;
   } else if (write_mode || playing) {
     for (int i = 0; i < STEPS; i++) {
       if (patterns[cur.pattern][i] & (1U << sound)) {
-        levels[i] = LED_LOW;
+        levels[i] = LED_DIM;
       }
     }
   } else {
-    levels[sound] = LED_LOW;
+    levels[sound] = LED_DIM;
   }
   if (playing) {
-    levels[step] = LED_MED;
+    levels[step] = LED_MID;
   }
   for (int i = 0; flash_ms > 0 && i < 16; i++) {
     if (flash_keys & (1U << i)) {
-      levels[i] = LED_FLASH;
+      levels[i] = LED_MAX;
     }
   }
   for (int i = 0; i < 16; i++) {
