@@ -2898,7 +2898,8 @@ static void voices_silence(void)
   __enable_irq();
 }
 
-/* Deep sleep until a key goes down, then wake everything and wait for it to come back up. */
+/* Deep sleep until a key goes down, then wake everything and wait for it to come back up. Keys
+ * only wake it, except sound + write, the talking clock, which starts as the second goes down. */
 static void sleep_until_key(void)
 {
   voices_silence();
@@ -2927,9 +2928,15 @@ static void sleep_until_key(void)
 
   audio_wake();
   led_scan_start();
+  int clock_asked = 0;
   for (int up_ms = 0; up_ms < WAKE_RELEASE_MS; up_ms++) {
-    if (keys_read()) {
+    uint32_t held = keys_read();
+    if (held) {
       up_ms = -1;
+    }
+    if (!clock_asked && (held & KEY_SOUND) && (held & KEY_WRITE) && !(held & (KEY_PATTERN | KEY_SOLO))) {
+      clock_asked = 1;
+      talk_start();
     }
     clock_update();
     delay_us(1000);
