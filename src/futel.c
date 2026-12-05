@@ -255,6 +255,7 @@ static const uint16_t chain_setting[STORE_LAYERS] = { SETTING_CHAIN, SETTING_B_C
 static volatile int playing; /* the step clock, running while either side plays or waits */
 static volatile int step;
 static volatile uint16_t fired; /* sounds triggered, for the display to pick up */
+static volatile uint16_t led_fired[STORE_LAYERS]; /* and for the LEDs, by side */
 static int write_mode;
 static int bpm = 120;
 
@@ -1336,6 +1337,7 @@ static int start_voice_at(int inst, int s, int held, int plain, uint32_t from, u
   v->started_at = sample_clock;
   v->preparing = 0;
   fired |= 1U << s;
+  led_fired[inst] |= (uint16_t)(1U << s);
   shed_load(use);
   __enable_irq();
   return use;
@@ -2188,13 +2190,79 @@ static void number_key(int key, uint32_t held, int *write_used, int *chain_start
   }
 }
 
-/* Set notes are low and the cursor is medium; high is too bright for everyday use. Holding a
- * modifier swaps the pattern for its value, keeping the cursor running. */
+/* LEDs. Everyday levels are dim, mid and bright; max only strobes briefly (FX's key). */
+#define NOTE_FLASH_MS 60 /* a triggered note's LED bright this long, then mid while it sounds */
+#define SWEEP_MS 180     /* switching sides, the column crosses the grid in this long */
+static int side_sweep_ms; /* counting down while the column sweeps */
+static int side_sweep_to; /* the side it's sweeping to */
+
+/* A side's column: 1-5-9-13 for A, 4-8-12-16 for B (the LEDs are 4 rows of 4). x is where it
+ * stands across the grid in 256ths of a column, 0 to 3 * 256: between two columns it lights both,
+ * shared by how near, so a slide looks smooth. */
+static void led_column(uint8_t *levels, int x, int level, const int *shimmer)
+{
+  int col = x / 256, part = x % 256;
+  for (int r = 0; r < 4; r++) {
+    int l = shimmer ? shimmer[r] : level;
+    int near = (l * (256 - part) + 128) / 256, far = (l * part + 128) / 256;
+    levels[4 * r + col] = (uint8_t)(near > levels[4 * r + col] ? near : levels[4 * r + col]);
+    if (col < 3) {
+      levels[4 * r + col + 1] = (uint8_t)(far > levels[4 * r + col + 1] ? far : levels[4 * r + col + 1]);
+    }
+  }
+}
+
+/* Holding sound + pattern: the current side's column, shimmering. A wave runs up it, each LED
+ * between dim and bright, a little out of step with the others. */
+static void led_shimmer(int now_ms, int *out)
+{
+  for (int r = 0; r < 4; r++) {
+    int t = (now_ms + (3 - r) * 110 + r * r * 37) % 600; /* 600ms around, rows offset */
+    int tri = t < 300 ? t : 600 - t;                     /* 0-300 and back */
+    out[r] = LED_DIM2 + tri * (LED_BRIGHT - LED_DIM2) / 300;
+  }
+}
+
+/* What the 16 LEDs show, from the keys held and what's playing:
+ *   bpm held        the volume
+ *   pattern held    the chain, the selected pattern mid
+ *   sound + pattern the side's column shimmering, or while mixing, a column standing at the mix
+ *   sound held      the selected sound
+ *   write mode      the pattern's steps for the selected sound, and the playhead
+ *   otherwise       each sound in the pattern dim; playing, a note flashes bright as it starts,
+ *                   is mid while it sounds, and the playhead is mid
+ * Switching sides, the column sweeps across to the new side's edge. An FX key strobes at max. */
 static void update_leds(uint32_t held)
 {
+  static int now_ms;
+  static uint8_t flash[SOUNDS]; /* ms left of each note's bright flash */
   uint8_t levels[16] = { 0 };
+  int now_step = step;
 
-  if (held & KEY_BPM) {
+  now_ms++;
+  __disable_irq();
+  uint16_t started = led_fired[instrument];
+  led_fired[0] = led_fired[1] = 0;
+  __enable_irq();
+  for (int s = 0; s < SOUNDS; s++) {
+    flash[s] = (started & (1U << s)) ? NOTE_FLASH_MS : flash[s] > 0 ? flash[s] - 1 : 0;
+  }
+
+  if (side_sweep_ms > 0) {
+    int from = side_sweep_to == INSTRUMENT_TONES ? 3 * 256 : 0, to = 3 * 256 - from;
+    int done = (SWEEP_MS - side_sweep_ms) * 256 / SWEEP_MS;
+    done = done * done / 256 * (3 * 256 - 2 * done) / 256; /* eased: slow, fast, slow */
+    led_column(levels, from + (to - from) * done / 256, LED_BRIGHT, 0);
+    side_sweep_ms--;
+  } else if ((held & KEY_SOUND) && (held & KEY_PATTERN)) {
+    if (mixing) { /* left of center favours A, at the left edge */
+      led_column(levels, (mix_balance + 127) * 3 * 256 / 254, LED_BRIGHT, 0);
+    } else {
+      int shimmer[4];
+      led_shimmer(now_ms, shimmer);
+      led_column(levels, instrument == INSTRUMENT_TONES ? 0 : 3 * 256, 0, shimmer);
+    }
+  } else if (held & KEY_BPM) {
     for (int i = 0; i <= audio_volume(); i++) {
       levels[i] = LED_DIM;
     }
@@ -2205,17 +2273,33 @@ static void update_leds(uint32_t held)
     levels[cur.pattern] = LED_MID;
   } else if (held & KEY_SOUND) {
     levels[sound] = LED_DIM;
-  } else if (write_mode || playing) {
+  } else if (write_mode) {
     for (int i = 0; i < STEPS; i++) {
       if (patterns[cur.pattern][i] & (1U << sound)) {
         levels[i] = LED_DIM;
       }
     }
+    if (playing) {
+      levels[now_step] = LED_MID;
+    }
   } else {
-    levels[sound] = LED_DIM;
-  }
-  if (playing) {
-    levels[step] = LED_MID;
+    uint16_t in_pattern = 0, sounding_now = 0;
+    for (int i = 0; i < STEPS; i++) {
+      in_pattern |= patterns[cur.pattern][i];
+    }
+    for (int i = 0; i < VOICES; i++) {
+      const voice_t *v = &voices[i];
+      if (v->instrument == instrument && v->sound >= 0 && (v->samples_left > 0 || v->amp > 0)) {
+        sounding_now |= (uint16_t)(1U << v->sound);
+      }
+    }
+    if (playing) {
+      levels[now_step] = LED_MID;
+    }
+    for (int s = 0; s < SOUNDS; s++) {
+      int l = flash[s] ? LED_BRIGHT : (sounding_now & (1U << s)) ? LED_MID : (in_pattern & (1U << s)) ? LED_DIM : 0;
+      levels[s] = (uint8_t)(l > levels[s] ? l : levels[s]);
+    }
   }
   for (int i = 0; flash_ms > 0 && i < 16; i++) {
     if (flash_keys & (1U << i)) {
@@ -3262,6 +3346,8 @@ int main(void)
       combo_used = 0;
     } else if (!combo && was_combo && !combo_used) {
       instrument = !instrument;
+      side_sweep_to = instrument;
+      side_sweep_ms = SWEEP_MS;
     }
     was_combo = combo;
     /* Toggle on release, since holding it while playing records instead. */
