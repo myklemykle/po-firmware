@@ -53,7 +53,7 @@
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
- *   bpm + left knob      set the swing, shown as 0-95
+ *   bpm + left knob      set the swing, shown as 0-50: 33 is a triplet feel, 50 dotted
  *   bpm + number         set the volume
  *   solo + bpm           sync mode, SY0-SY5 as stock, each a press. Sync is 2 pulses per beat
  *                        on the left channel; the other side of the jack is stereo sound, or
@@ -160,7 +160,7 @@ _Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h:
 #define MESSAGE_MS 1000
 #define KNOB_MS 20
 #define KNOB_MOVED 80 /* out of 4095, to ignore noise until it's really turned */
-#define SWING_MAX 95 /* percent of a step that even-numbered steps get delayed */
+#define SWING_MAX 50 /* percent of a step that even-numbered steps get delayed: 33 triplet, 50 dotted */
 #define MIN_STEP_TICKS 8 /* COMP0 takes a few ticks to sync, so never schedule closer than this */
 
 #define SMOOTHING_SHIFT 3 /* each update moves 1/8 of the way, smoothing over about 11ms */
@@ -3063,8 +3063,8 @@ int main(void)
   if (store.settings[SETTING_BPM] >= BPM_MIN && store.settings[SETTING_BPM] <= BPM_MAX) {
     bpm = store.settings[SETTING_BPM];
   }
-  if (store.settings[SETTING_SWING] <= SWING_MAX) {
-    swing = store.settings[SETTING_SWING];
+  if (store.settings[SETTING_SWING] <= 95) { /* 95 was the most before the range was 0-50 */
+    swing = store.settings[SETTING_SWING] < SWING_MAX ? store.settings[SETTING_SWING] : SWING_MAX;
   }
   /* A log from before chains has only the selected pattern, which makes a chain of one. One from
    * before sides had a single chain, which B starts with too. */
@@ -3294,10 +3294,8 @@ int main(void)
       }
       if (left_live) {
         bpm_used = 1;
-        /* Cubed, so the musical low range gets most of the twist: half turn is about 12, three
-         * quarters about 40. The top values all sound like flams. */
-        uint32_t k = (uint32_t)left;
-        swing = (int)((k * k / 4095U) * k / 4095U * SWING_MAX / 4095U);
+        /* Straight across the turn: past a dotted feel (50) it all sounds like flams. */
+        swing = left * SWING_MAX / 4095;
         show_message(swing);
       }
     }
