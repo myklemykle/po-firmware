@@ -11,11 +11,10 @@
 #define KEY_RELEASE_MS 30 /* and up this long to count as released: held domes can drop out briefly */
 
 /* Each LED row gets a short pulse: only 47R limits the current, and a row can source 4 LEDs.
- * Pulse lengths set brightness, close to the stock firmware's 3/16/42us. */
-#define LED_LOW_US 2
-#define LED_MED_US 16
-#define LED_HIGH_US 40
-#define LED_FLASH_US 200 /* lit this long: the same drive, only longer */
+ * Pulse lengths set brightness: by level (board.h), close to the stock firmware's 3/16/42us for
+ * dim, mid and bright, with steps between for fades. Max is the same drive, only longer. */
+static const uint8_t led_us[LED_LEVELS] = { 0, 2, 4, 8, 16, 25, 40, 200 };
+#define LED_INLINE_US 4 /* pulses this short end inside the row's first interrupt */
 #define LED_ROW_US 250
 
 uint32_t cpu_mhz = 14;
@@ -150,24 +149,52 @@ static void led_timer_next(uint32_t us)
   }
 }
 
-static void led_cols_off(const uint8_t *levels, int level)
-{
-  for (int col = 0; col < 4; col++) {
-    if (levels[col] == level) {
-      pin_high(led_cols[col]);
-    }
-  }
-}
+/* For a debugger: the scan's own cost, in CPU cycles (DWT, once audio has started it), and how
+ * many interrupts that took. Entry and exit add about 24 cycles each that this doesn't see. */
+volatile struct {
+  uint32_t cycles, calls;
+} led_timing;
 
-/* One row per pass through the phases: the columns start together and end by brightness, the
- * fourth only when something's flashing. */
+static void led_scan_step(void);
+
 void TIMER1_IRQHandler(void)
 {
-  static int row, phase;
-  static uint8_t levels[4];
+  uint32_t start = DWT->CYCCNT;
+  led_scan_step();
+  led_timing.cycles += DWT->CYCCNT - start;
+  led_timing.calls++;
+}
+
+/* This row's lit columns whose pulses end by `us`, off. Returns the next end after it, or 0. */
+static uint32_t led_cols_end(const uint8_t *ends, uint32_t us)
+{
+  uint32_t next = 0;
+
+  for (int col = 0; col < 4; col++) {
+    if (!ends[col]) {
+      continue;
+    }
+    if (ends[col] <= us) {
+      pin_high(led_cols[col]);
+    } else if (!next || ends[col] < next) {
+      next = ends[col];
+    }
+  }
+  return next;
+}
+
+/* A row at a time: its lit columns start together and end by brightness, with an interrupt for
+ * each distinct end past the first few microseconds, and one to start the next row. So a dark
+ * or dim row takes one interrupt. */
+static void led_scan_step(void)
+{
+  static int row, in_row;
+  static uint32_t at; /* microseconds into the row */
+  static uint8_t ends[4];
+  uint32_t next;
 
   TIMER1->IFC = TIMER_IFC_OF;
-  if (phase == 0) {
+  if (!in_row) {
     row = (row + 1) & 3;
     if (play_led_pulsing) {
       if (row < 2) {
@@ -176,44 +203,43 @@ void TIMER1_IRQHandler(void)
         pin_low(swclk);
       }
     }
+    uint32_t lit = 0, inline_us = 0;
     for (int col = 0; col < 4; col++) {
-      levels[col] = led_level[row * 4 + col];
-      if (levels[col] != LED_OFF) {
+      uint8_t level = led_level[row * 4 + col];
+      ends[col] = led_us[level < LED_LEVELS ? level : LED_LEVELS - 1];
+      if (ends[col]) {
+        lit = 1;
         pin_low(led_cols[col]);
+        if (ends[col] <= LED_INLINE_US && ends[col] > inline_us) {
+          inline_us = ends[col];
+        }
       }
     }
-    /* The low pulse is too short for its own interrupt, and it must not be stretched by audio.
+    if (!lit) {
+      led_timer_next(LED_ROW_US);
+      return;
+    }
+    /* Short pulses are too short for their own interrupt, and mustn't be stretched by audio.
      * This masks interrupts for less than one I2S frame, so audio can't underrun. */
     __disable_irq();
     pin_high(led_rows[row]);
-    delay_us(LED_LOW_US);
-    led_cols_off(levels, LED_LOW);
+    if (inline_us) {
+      delay_us(inline_us);
+    }
+    at = inline_us;
+    next = led_cols_end(ends, at);
     __enable_irq();
-    led_timer_next(LED_MED_US - LED_LOW_US);
-    phase = 1;
-  } else if (phase == 1) {
-    led_cols_off(levels, LED_MED);
-    led_timer_next(LED_HIGH_US - LED_MED_US);
-    phase = 2;
-  } else if (phase == 2) {
-    led_cols_off(levels, LED_HIGH);
-    int flashing = 0;
-    for (int col = 0; col < 4; col++) {
-      flashing |= levels[col] == LED_FLASH;
-    }
-    if (flashing) {
-      led_timer_next(LED_FLASH_US - LED_HIGH_US);
-      phase = 3;
-    } else {
-      pin_low(led_rows[row]);
-      led_timer_next(LED_ROW_US - LED_HIGH_US);
-      phase = 0;
-    }
   } else {
-    led_cols_off(levels, LED_FLASH);
+    next = led_cols_end(ends, at);
+  }
+  if (next) {
+    led_timer_next(next - at);
+    at = next;
+    in_row = 1;
+  } else {
     pin_low(led_rows[row]);
-    led_timer_next(LED_ROW_US - LED_FLASH_US);
-    phase = 0;
+    led_timer_next(LED_ROW_US - at);
+    in_row = 0;
   }
 }
 

@@ -35,7 +35,9 @@ void led_on(int led);
 void led_off(int led);
 
 /* Or scan them from a timer interrupt, each at its own brightness. */
-enum { LED_OFF, LED_LOW, LED_MED, LED_HIGH, LED_FLASH }; /* FLASH: most of its row's time, for a blink */
+/* Dim, mid and bright for everyday; max only as a brief strobe (it's most of its row's time).
+ * The levels between are for fades: brightness goes up level by level. */
+enum { LED_OFF, LED_DIM, LED_DIM2, LED_DIM3, LED_MID, LED_MID2, LED_BRIGHT, LED_MAX, LED_LEVELS };
 extern volatile uint8_t led_level[16];
 void led_scan_start(void);
 void led_scan_stop(void); /* and every LED off, as before sleeping */
