@@ -148,6 +148,15 @@ int automation_value(int pattern, int sound, int param, int point, int fraction,
   return a + ((b - a) * fraction) / 256;
 }
 
+void automation_points(int pattern, int sound, int kind, int point, int8_t *out, int n)
+{
+  int lane = find_lane(pattern, sound, kind);
+
+  for (int i = 0; i < n; i++) {
+    out[i] = lane == NO_LANE ? AUTO_UNSET : image.points[lane][(point + i) % AUTO_POINTS];
+  }
+}
+
 int automation_write(int pattern, int sound, int param, int point, int value)
 {
   int lane = find_lane(pattern, sound, param);
