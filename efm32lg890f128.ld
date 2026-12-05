@@ -3,6 +3,10 @@
 INCLUDE memory.ld
 
 __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+/* The stack grows down from the top into whatever .bss leaves, with nothing to stop it: futel
+ * has been measured at 1248 bytes deep (tools/stackcheck.py), and once ran 700 past the end of
+ * .bss into the knob moves' index. Keep this much clear. */
+__stack_size = 2048;
 
 SECTIONS
 {
@@ -37,3 +41,4 @@ SECTIONS
     __bss_end = .;
   } > RAM
 }
+ASSERT(__bss_end + __stack_size <= __stack_top, "RAM: .bss leaves less than __stack_size for the stack")

@@ -53,7 +53,7 @@
  *                        Pressed again, it stops
  *   bpm                  cycle tempo presets
  *   bpm + right knob     set the tempo
- *   bpm + left knob      set the swing, shown as 0-95
+ *   bpm + left knob      set the swing, shown as 0-50: 33 is a triplet feel, 50 dotted
  *   bpm + number         set the volume
  *   solo + bpm           sync mode, SY0-SY5 as stock, each a press. Sync is 2 pulses per beat
  *                        on the left channel; the other side of the jack is stereo sound, or
@@ -91,6 +91,8 @@
  *   knobs, holding write while playing
  *                        same, for every sound that's sounding; once turned, a knob keeps
  *                        recording where it rests until write is let go
+ *   numbers + knobs, stopped, on A
+ *                        clear those sounds' recorded moves for that knob in this pattern
  *   numbers + knobs, on B
  *                        while playing, change those sounds' speed and formants as they play, for
  *                        as long as the keys are held; with write held too, it records. While
@@ -160,7 +162,7 @@ _Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h:
 #define MESSAGE_MS 1000
 #define KNOB_MS 20
 #define KNOB_MOVED 80 /* out of 4095, to ignore noise until it's really turned */
-#define SWING_MAX 95 /* percent of a step that even-numbered steps get delayed */
+#define SWING_MAX 50 /* percent of a step that even-numbered steps get delayed: 33 triplet, 50 dotted */
 #define MIN_STEP_TICKS 8 /* COMP0 takes a few ticks to sync, so never schedule closer than this */
 
 #define SMOOTHING_SHIFT 3 /* each update moves 1/8 of the way, smoothing over about 11ms */
@@ -2898,7 +2900,8 @@ static void voices_silence(void)
   __enable_irq();
 }
 
-/* Deep sleep until a key goes down, then wake everything and wait for it to come back up. */
+/* Deep sleep until a key goes down, then wake everything and wait for it to come back up. Keys
+ * only wake it, except sound + write, the talking clock, which starts as the second goes down. */
 static void sleep_until_key(void)
 {
   voices_silence();
@@ -2927,9 +2930,15 @@ static void sleep_until_key(void)
 
   audio_wake();
   led_scan_start();
+  int clock_asked = 0;
   for (int up_ms = 0; up_ms < WAKE_RELEASE_MS; up_ms++) {
-    if (keys_read()) {
+    uint32_t held = keys_read();
+    if (held) {
       up_ms = -1;
+    }
+    if (!clock_asked && (held & KEY_SOUND) && (held & KEY_WRITE) && !(held & (KEY_PATTERN | KEY_SOLO))) {
+      clock_asked = 1;
+      talk_start();
     }
     clock_update();
     delay_us(1000);
@@ -3063,8 +3072,8 @@ int main(void)
   if (store.settings[SETTING_BPM] >= BPM_MIN && store.settings[SETTING_BPM] <= BPM_MAX) {
     bpm = store.settings[SETTING_BPM];
   }
-  if (store.settings[SETTING_SWING] <= SWING_MAX) {
-    swing = store.settings[SETTING_SWING];
+  if (store.settings[SETTING_SWING] <= 95) { /* 95 was the most before the range was 0-50 */
+    swing = store.settings[SETTING_SWING] < SWING_MAX ? store.settings[SETTING_SWING] : SWING_MAX;
   }
   /* A log from before chains has only the selected pattern, which makes a chain of one. One from
    * before sides had a single chain, which B starts with too. */
@@ -3294,10 +3303,8 @@ int main(void)
       }
       if (left_live) {
         bpm_used = 1;
-        /* Cubed, so the musical low range gets most of the twist: half turn is about 12, three
-         * quarters about 40. The top values all sound like flams. */
-        uint32_t k = (uint32_t)left;
-        swing = (int)((k * k / 4095U) * k / 4095U * SWING_MAX / 4095U);
+        /* Straight across the turn: past a dotted feel (50) it all sounds like flams. */
+        swing = left * SWING_MAX / 4095;
         show_message(swing);
       }
     }
@@ -3324,9 +3331,11 @@ int main(void)
     }
 
     /* On B, holding sample keys, the knobs play onto those sounds once really turned, and record
-     * too with write held while playing. */
+     * too with write held while playing. Stopped, on either side, a turn clears those sounds'
+     * recorded moves for that knob in this pattern (and on B sets their own value). */
     uint32_t numbers = keys & 0xffffU;
-    int tweaking = instrument == INSTRUMENT_DRUMS && numbers && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX));
+    int tweaking = (instrument == INSTRUMENT_DRUMS || !playing) && numbers
+                   && !(keys & (KEY_BPM | KEY_SOUND | KEY_PATTERN | KEY_FX));
     int tweak_records = tweaking && playing && (keys & KEY_WRITE);
     static int tweak_start[AUTO_PARAMS], tweak_live[AUTO_PARAMS];
     static uint16_t tweak_cleared[AUTO_PARAMS]; /* sounds whose lane this hold has cleared */
@@ -3358,10 +3367,10 @@ int main(void)
             } else {
               if (!(tweak_cleared[k] & (1U << n))) {
                 tweak_cleared[k] |= (uint16_t)(1U << n); /* once per hold, as its turn begins */
-                automation_clear_lane(cur.pattern, n, KIND(k, INSTRUMENT_DRUMS));
+                automation_clear_lane(cur.pattern, n, KIND(k, instrument));
                 bases_changed = 1;
               }
-              if (base_value[n][k] != deviation) {
+              if (instrument == INSTRUMENT_DRUMS && base_value[n][k] != deviation) {
                 base_value[n][k] = (int8_t)deviation;
                 bases_changed = 1;
               }
@@ -3369,6 +3378,8 @@ int main(void)
           }
           if (tweak_records) {
             record_knob(k, value, (uint16_t)numbers, 0, 1, &write_used);
+          } else if (instrument == INSTRUMENT_TONES) {
+            show_message(0); /* cleared: A's sounds have no value of their own */
           } else {
             show_message(deviation < 0 ? -deviation : deviation);
           }

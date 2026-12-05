@@ -4,10 +4,16 @@
 #include "automation.h"
 #include "patstore.h"
 
-#define MAX_LANES 255
+#ifdef STACK_PROBE /* a test build with 4KB more stack, to measure it: knob moves start empty and never save */
+#define MAX_LANES 175
+#else
+#define MAX_LANES 231 /* 255 before the stack got its 2KB */
+#endif
 #define LANE_FREE 0xFFFF
 #define NO_LANE 0xFF
-#define MAGIC 0x504F4132UL /* "POA2": param 0 became note length, so older images are dropped */
+#define MAGIC 0x504F4133UL /* "POA3": 231 lanes */
+#define MAGIC_255 0x504F4132UL /* "POA2": 255 lanes, read and saved as POA3 */
+#define LANES_255 255
 #define HEADER_WORDS 2
 
 typedef struct {
@@ -80,29 +86,64 @@ static void rebuild_index(void)
   }
 }
 
+/* Take a saved image's lanes, as many as fit and each key once. A stack overflowing into lane_of
+ * used to lose lanes from the index, so a key could be saved many times over: the newest is the
+ * last, which the index chose too. Anything dropped saves at the next stop. */
+static void load_lanes(const uint16_t *keys, const int8_t *points, int lanes)
+{
+  int used = 0;
+
+  for (int i = 0; i <= MAX_LANES; i++) {
+    image.keys[i] = LANE_FREE;
+  }
+  for (int from = lanes - 1; from >= 0; from--) {
+    uint16_t key = keys[from];
+    int seen = key == LANE_FREE;
+    for (int i = 0; !seen && i < used; i++) {
+      seen = image.keys[i] == key;
+    }
+    if (seen) {
+      dirty |= key != LANE_FREE;
+      continue;
+    }
+    if (used == MAX_LANES) {
+      dirty = 1;
+      continue;
+    }
+    image.keys[used] = key;
+    for (int i = 0; i < AUTO_POINTS; i++) {
+      image.points[used][i] = points[from * AUTO_POINTS + i];
+    }
+    used++;
+  }
+}
+
 void automation_load(void)
 {
+  uint32_t magic = 0;
+
   active_bank = -1;
+  dirty = 0;
   for (int bank = 0; bank < 2; bank++) {
     uint32_t *p = bank_address(bank);
-    if (p[0] == MAGIC && (active_bank < 0 || p[1] - active_sequence < 0x80000000UL)) {
+    if ((p[0] == MAGIC || p[0] == MAGIC_255) && (active_bank < 0 || p[1] - active_sequence < 0x80000000UL)) {
       active_bank = bank;
       active_sequence = p[1];
+      magic = p[0];
     }
   }
-  if (active_bank >= 0) {
-    uint32_t *from = bank_address(active_bank) + HEADER_WORDS;
-    uint32_t *to = (uint32_t *)&image;
-    for (uint32_t i = 0; i < IMAGE_WORDS; i++) {
-      to[i] = from[i];
-    }
+#ifdef STACK_PROBE
+  active_bank = -1;
+#endif
+  if (active_bank < 0) {
+    load_lanes(0, 0, 0);
   } else {
-    for (int i = 0; i <= MAX_LANES; i++) {
-      image.keys[i] = LANE_FREE;
-    }
+    const uint16_t *keys = (const uint16_t *)(bank_address(active_bank) + HEADER_WORDS);
+    int lanes = magic == MAGIC ? MAX_LANES : LANES_255;
+    dirty = magic != MAGIC;
+    load_lanes(keys, (const int8_t *)(keys + lanes + 1), lanes);
   }
   rebuild_index();
-  dirty = 0;
 }
 
 int automation_changed(void)
@@ -110,8 +151,35 @@ int automation_changed(void)
   return dirty;
 }
 
+/* On A a point never recorded reads as 0, so a lane of nothing else is the same as none: free it
+ * rather than save it. (B's sounds have their own values, which a recorded 0 overrides.) */
+static void free_empty_lanes(void)
+{
+  for (int lane = 0; lane < MAX_LANES; lane++) {
+    uint16_t key = image.keys[lane];
+    int kind = key & 0xf;
+    if (key == LANE_FREE || kind_instrument(kind) != 0) {
+      continue;
+    }
+    int empty = 1;
+    for (int i = 0; empty && i < AUTO_POINTS; i++) {
+      empty = image.points[lane][i] == 0 || image.points[lane][i] == AUTO_UNSET;
+    }
+    if (empty) {
+      __disable_irq();
+      forget_lane(key >> 8 & 0xf, key >> 4 & 0xf, kind, lane);
+      __enable_irq();
+    }
+  }
+}
+
 int automation_save(void)
 {
+  free_empty_lanes();
+#ifdef STACK_PROBE
+  dirty = 0;
+  return 0;
+#endif
   int bank = active_bank < 0 ? 0 : !active_bank;
   uint32_t *to = bank_address(bank);
   uint32_t *from = (uint32_t *)&image;
