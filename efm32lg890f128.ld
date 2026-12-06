@@ -35,7 +35,10 @@ SECTIONS
   .bss (NOLOAD) :
   {
     __bss_start = .;
-    *(SORT_BY_ALIGNMENT(.bss*)) /* the most aligned first (dma_blocks, 512), so none pads */
+    /* The most aligned first (dma_blocks, 512), so none pads. But that puts .bss on a 512-byte
+     * boundary: .data a byte over 512 costs nearly 512 more. Keep initialised statics out of
+     * .data (zero them, and set them on first use). */
+    *(SORT_BY_ALIGNMENT(.bss*))
     *(COMMON)
     . = ALIGN(4);
     __bss_end = .;
