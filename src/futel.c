@@ -706,7 +706,9 @@ volatile struct {
   uint32_t cycles[6], samples[2], synth_steps;
 } render_profile;
 static volatile uint32_t load_shed; /* for a debugger: voices faded out to keep within LOAD_BUDGET */
-/* For a debugger: the slowest block since zeroed, and what each voice was doing in it. */
+#ifdef RENDER_PROFILE
+/* For a debugger: the slowest block since zeroed, and what each voice was doing in it. Built only with
+ * EXTRA_CFLAGS="-DRENDER_PROFILE -DSTACK_PROBE", as RAM is short (the probe frees 4KB). */
 volatile struct {
   uint32_t total, before, after; /* all of it; animating; the bus and mixing */
   uint32_t cycles[VOICES];
@@ -714,6 +716,7 @@ volatile struct {
   int8_t formant[VOICES], instrument[VOICES], at[VOICES], effect;
   uint32_t warps_left;
 } worst_block;
+#endif
 
 
 /* What a voice costs the audio a block, about, in cycles (from the CELP_BENCH figures): B's
@@ -1187,6 +1190,7 @@ void audio_render_block(int16_t *out, int n)
   uint32_t t4 = DWT->CYCCNT;
   render_profile.cycles[3] += t4 - t1;
   NVIC_SetPendingIRQ(AES_IRQn); /* B's next filters, once this is done */
+#ifdef RENDER_PROFILE
   if (t4 - t0 > worst_block.total) {
     uint32_t in_voices = 0;
     worst_block.total = t4 - t0;
@@ -1204,6 +1208,11 @@ void audio_render_block(int16_t *out, int n)
     worst_block.effect = (int8_t)effect;
     worst_block.warps_left = celp_warps_left;
   }
+#else
+  (void)voice_cycles;
+  (void)t_voices;
+  (void)effect;
+#endif
 }
 
 /* Background work for B's decoders, below the audio and the sequencer: the AES interrupt, which
