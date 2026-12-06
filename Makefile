@@ -74,7 +74,7 @@ flash: $(BUILD)/$(APP).elf
 LLVM ?= /opt/homebrew/opt/llvm/bin
 WASM_LD ?= /opt/homebrew/opt/lld/bin/wasm-ld
 wasm: build/celp.wasm
-build/celp.wasm: tools/celp_wasm.c src/celp.h src/celp_kit.h src/kit.h Makefile
+build/celp.wasm: tools/celp_wasm.c src/celp.h src/saw_table.h src/celp_kit.h src/kit.h Makefile
 	mkdir -p build
 	$(LLVM)/clang --target=wasm32 -O2 -ffreestanding -nostdlib -fno-builtin -Isrc -Itools/wasm_include \
 		-Wall -Wno-unused-function -c tools/celp_wasm.c -o build/celp_wasm.o
