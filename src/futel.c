@@ -140,6 +140,7 @@
 #include "po33_lcd.h"
 #endif
 #include "sine_table.h"
+#include "up_table.h"
 #include "time_voice.h"
 _Static_assert(CELP_CLIPS == TV_CLIPS, "celp_kit.h is from another time_voice.h: run tools/celp_kit.mjs");
 
@@ -390,6 +391,97 @@ static volatile int supply_mv;
 typedef struct {
   int32_t env, gain; /* gain Q12 */
 } comp_t;
+
+/* B's bus has its own, which looks 1ms ahead: when a peak is coming, the gain ramps down to meet
+ * it, rather than dropping on the peak itself, which clipped it. A talkbox's tone ringing in a
+ * formant peaks at 3 times full scale. */
+#define B_COMP_AHEAD 8 /* samples at 8kHz; a power of 2 */
+typedef struct {
+  int32_t env, gain, slope; /* gain Q12; slope, how far it's ramping down a sample */
+  int32_t delayed[B_COMP_AHEAD];
+  int16_t want[B_COMP_AHEAD];
+  uint8_t at;
+} comp_ahead_t;
+
+/* B's bus runs these every 8kHz sample: for speed, not size (and no memmove: there's no libc) */
+#define BUS_FAST __attribute__((optimize("O2", "no-tree-loop-distribute-patterns")))
+static BUS_FAST int32_t compress_ahead(comp_ahead_t *c, int32_t x)
+{
+  if (!c->gain) { /* starting: zeroed, it's in .bss, not .data (see the linker script) */
+    c->gain = 4096;
+  }
+  int32_t ax = x < 0 ? -x : x;
+  c->env = ax > c->env ? ax : c->env - (c->env >> B_COMP_RELEASE) - (c->env > 0);
+  int32_t want = c->env > B_COMP_TARGET / (B_COMP_BOOST / 4096) ? (int32_t)(((uint32_t)B_COMP_TARGET << 12) / (uint32_t)c->env)
+                                                                : B_COMP_BOOST;
+  int at = c->at;
+  int32_t out = c->delayed[at]; /* in B_COMP_AHEAD samples ago, out now */
+  c->delayed[at] = x;
+  c->want[at] = (int16_t)want;
+  c->at = (uint8_t)((at + 1) & (B_COMP_AHEAD - 1));
+  int32_t least = want;
+  for (int i = 0; i < B_COMP_AHEAD; i++) {
+    least = c->want[i] < least ? c->want[i] : least;
+  }
+  if (want < c->gain) { /* reach it by the time it's out, keeping any steeper ramp already going */
+    int32_t slope = (c->gain - want + B_COMP_AHEAD - 1) / B_COMP_AHEAD;
+    c->slope = slope > c->slope ? slope : c->slope;
+  }
+  if (c->slope) {
+    c->gain -= c->slope;
+    if (c->gain <= least) {
+      c->gain = least;
+      c->slope = 0;
+    }
+  } else if (least > c->gain) {
+    c->gain += (least - c->gain) >> 8; /* up gently */
+  }
+  return (int32_t)(((int64_t)out * c->gain) >> 12);
+}
+
+/* And a low-pass at 3.4kHz first (Butterworth, flat to 2.5kHz, -19dB at 3.8kHz): B is made at
+ * 8kHz, and the curve that brings it up to the output rate mirrors whatever's near 4kHz into
+ * 4-8kHz as fizz. Formants moved up put a lot there. Q14. */
+typedef struct {
+  int32_t x1, x2, y1, y2;
+} lowpass_t;
+
+static BUS_FAST int32_t lowpass(lowpass_t *f, int32_t x)
+{
+  int64_t acc = (int64_t)11727 * (x + 2 * f->x1 + f->x2) - (int64_t)22101 * f->y1 - (int64_t)8421 * f->y2;
+  int32_t y = (int32_t)(acc >> 14);
+  f->x2 = f->x1;
+  f->x1 = x;
+  f->y2 = f->y1;
+  f->y1 = y;
+  return y;
+}
+
+/* B's bus doubled to 16kHz (up_table.h), then a straight line between 16kHz samples to the
+ * output rate. The cubic curve straight from 8kHz that this replaced mirrored B's band about 8kHz
+ * only 11-21dB down at 2.4-3.1kHz, where formants moved up put a lot: metallic fizz. This keeps
+ * them 24-29dB down there, and costs less. The last 2 * UP_HALF bus samples, oldest first, and
+ * the 16kHz sample due halfway after the middle one. */
+typedef struct {
+  int16_t x[2 * UP_HALF];
+  int32_t half;
+} up_half_t;
+
+/* A bus sample in: returns the 16kHz sample at the middle (UP_HALF samples ago), and keeps the
+ * one halfway after it. */
+static BUS_FAST int32_t up_half_push(up_half_t *u, int32_t in)
+{
+  for (int i = 0; i < 2 * UP_HALF - 1; i++) {
+    u->x[i] = u->x[i + 1];
+  }
+  u->x[2 * UP_HALF - 1] = (int16_t)(in > 32767 ? 32767 : (in < -32768 ? -32768 : in));
+  int32_t acc = 0;
+  for (int k = 0; k < UP_HALF; k++) {
+    acc += up_half[k] * (u->x[UP_HALF - 1 - k] + u->x[UP_HALF + k]);
+  }
+  u->half = acc >> 15;
+  return u->x[UP_HALF - 1];
+}
 
 static inline int32_t compress(comp_t *c, int32_t x)
 {
@@ -1112,7 +1204,11 @@ void audio_render_block(int16_t *out, int n)
     render_profile.samples[1] += n;
     t1 = t2;
   }
-  static celp_up_t bus_up;
+  static struct {
+    int32_t last, next; /* 16kHz samples, the output between them */
+    uint32_t clock;     /* Q16: how far between 8kHz samples */
+  } bus_up;
+  static up_half_t bus_half;
   static int32_t bus[BUS_MAX], side_a[BUS_MAX]; /* static: off the stack, which is short */
   uint32_t bus_step = KIT_STEP;
   static uint32_t outputs_per_step; /* and its inverse, Q16, worked out once */
@@ -1148,19 +1244,27 @@ void audio_render_block(int16_t *out, int n)
     render_profile.samples[0] += n;
     t1 = t2;
   }
-  static comp_t b_comp = { 0, 4096 };
+  static comp_ahead_t b_comp;
+  static lowpass_t b_lowpass;
   for (int j = 0; j < steps; j++) {
-    bus[j] = compress(&b_comp, bus[j]);
+    bus[j] = compress_ahead(&b_comp, lowpass(&b_lowpass, bus[j]));
   }
   celp_clock += (uint32_t)steps;
   int32_t *drums = part[INSTRUMENT_DRUMS];
-  for (int k = 0, j = 0; k < n; k++) { /* the bus, up to the output rate */
+  for (int k = 0, j = 0; k < n; k++) { /* the bus, doubled, then up to the output rate */
+    uint32_t was = bus_up.clock;
     bus_up.clock += bus_step;
     if (bus_up.clock >= 0x10000UL) {
       bus_up.clock -= 0x10000UL;
-      celp_up_push(&bus_up, bus[j++]);
+      bus_up.last = bus_up.next;
+      bus_up.next = up_half_push(&bus_half, bus[j++]);
     }
-    drums[k] += celp_up_at(&bus_up, bus_up.clock);
+    if (was < 0x8000UL && bus_up.clock >= 0x8000UL) { /* passing halfway (not after wrapping round) */
+      bus_up.last = bus_up.next;
+      bus_up.next = bus_half.half;
+    }
+    int32_t frac = (int32_t)((bus_up.clock << 1) & 0xffffUL) >> 4; /* Q12 of the way */
+    drums[k] += bus_up.last + (((bus_up.next - bus_up.last) * frac) >> 12);
   }
   uint32_t t3 = DWT->CYCCNT;
   render_profile.cycles[0] += t3 - t1;
