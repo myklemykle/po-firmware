@@ -31,6 +31,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "saw_table.h"
+
 #define CELP_ORDER 10
 #define CELP_RATE 8000
 #define CELP_SUB 40 /* samples a piece: 5ms */
@@ -415,7 +417,7 @@ static uint32_t celp_flatness(const int16_t *k)
   return p ? p : 1;
 }
 
-#define CELP_SAW_RMS 18919  /* of a full-scale sawtooth: 32768 / sqrt(3) */
+#define CELP_SAW_RMS 18919  /* of a full-scale sawtooth: 32768 / sqrt(3) (the tables' are a little less) */
 #define CELP_PINK_RMS 54109 /* of the pink noise below, measured */
 #define CELP_EXT_FLOOR 64   /* an outside source quieter than this is silence */
 /* A talkbox's source (the sawtooths, side A) through an unvoiced piece's filter, an S's, whistles:
@@ -750,7 +752,21 @@ static void celp_advance(celp_voice_t *v, const celp_frame_t *frames, uint32_t f
 
 /* A sample of a piece's source, before its scale: another source's mixed with the excitation by
  * how voiced the piece is (celp_plan_levels). */
-static inline int32_t celp_source(celp_voice_t *v, const celp_piece_t *p, int32_t e, int32_t ext)
+/* The talkbox's sawtooth at phase (Q32), from the band-limited table for its note (saw_table.h):
+ * counted out at 8kHz, its harmonics past 4kHz would fold back as grit. */
+static inline int32_t celp_saw(uint32_t phase, uint32_t step)
+{
+  int t = 0;
+  while (t < SAW_TABLES - 1 && step > saw_table_top[t]) {
+    t++;
+  }
+  const int16_t *w = &saw_table[t][phase >> 24];
+  int32_t frac = (int32_t)((phase >> 8) & 0xffff);
+  return (w[0] + (((w[1] - w[0]) * frac) >> 16)) * 2;
+}
+
+static inline int32_t celp_source(celp_voice_t *v, const celp_piece_t *p, int32_t e, int32_t ext,
+                                  uint32_t saw_step)
 {
   int32_t s;
   switch (p->source) {
@@ -766,7 +782,7 @@ static inline int32_t celp_source(celp_voice_t *v, const celp_piece_t *p, int32_
     break;
   }
   case CELP_SOURCE_SAW:
-    s = (int32_t)(v->saw >> 16) - 32768;
+    s = celp_saw(v->saw, saw_step);
     break;
   case CELP_SOURCE_EXT:
     s = ext;
@@ -820,7 +836,7 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
       v->want = -1;
     }
     if (v->now.source != CELP_SOURCE_CELP) {
-      e = celp_source(v, &v->now, e, ext);
+      e = celp_source(v, &v->now, e, ext, (uint32_t)saw_step);
     }
     x = celp_filter(v->y, v->now.a, (int32_t)(((int64_t)e * v->now.scale) >> 16));
   } else {
@@ -850,7 +866,7 @@ static CELP_FAST int32_t celp_sample(celp_voice_t *v, int32_t saw_step, int32_t 
         int s = v->rev_made - CELP_REV_WARM;
         int32_t e = v->hist[CELP_HIST - CELP_SUB + s];
         if (v->now.source != CELP_SOURCE_CELP) {
-          e = celp_source(v, &v->now, e, ext);
+          e = celp_source(v, &v->now, e, ext, (uint32_t)saw_step);
         }
         int32_t y = celp_filter(v->y, v->now.a, (int32_t)(((int64_t)e * v->now.scale) >> 16));
         if (s >= 0) {
